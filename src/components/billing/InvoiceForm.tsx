@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { billingApi, type CatalogEntry, type CreateInvoiceInput, type FreightType, type InvoiceView, type PriceTier, type UnbilledPackage } from '../../lib/billing'
 import { configApi, type ChargeConcept, type RateCardInfo } from '../../lib/config'
 import { customerApi, type Customer } from '../../lib/customer'
-import { FREIGHT_LABEL, fmtMoney, TIER_LABEL } from '../../lib/format'
+import { FREIGHT_LABEL, fmtMoney, TIER_LABEL, todayLocalISO } from '../../lib/format'
 import { AlertDialog, Button, Card, ConfirmDialog, Field, inputCls, SectionTitle, Spinner, Tooltip } from '../ui'
 import ClientSearch from '../ui/ClientSearch'
 import ChargeSummary from './ChargeSummary'
@@ -83,7 +83,7 @@ export default function InvoiceForm({
   const [pkgLoading, setPkgLoading] = useState(false)
   const [pkgErr, setPkgErr] = useState<string | null>(null)
   const [selectedIds, setSelectedIds] = useState<string[]>(prefill?.lines?.map((l) => l.packageId).filter((id): id is string => !!id) ?? [])
-  const [issueDate, setIssueDate] = useState(prefill?.issueDate ?? new Date().toISOString().slice(0, 10))
+  const [issueDate, setIssueDate] = useState(prefill?.issueDate ?? todayLocalISO())
   const [observations, setObservations] = useState('')
   const [currency, setCurrency] = useState<'USD' | 'NIO'>('USD')
   const [lines, setLines] = useState<DraftLine[]>(
@@ -134,7 +134,7 @@ export default function InvoiceForm({
         .getInvoice(invoiceId)
         .then((inv) => {
           setClientName(inv.clientName ?? '')
-          setIssueDate(inv.issueDate ?? new Date().toISOString().slice(0, 10))
+          setIssueDate(inv.issueDate ?? todayLocalISO())
           setObservations(inv.observations ?? '')
           const freightLines = inv.lines.filter((l) => l.lineType === 'freight')
           const otherLines = inv.lines.filter((l) => l.lineType === 'other')
