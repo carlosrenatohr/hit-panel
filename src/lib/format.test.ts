@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { foldAccents, fmtDate, toLocalDate, altCurrencyTotal, waPhone } from './format'
+import { foldAccents, fmtDate, toLocalDate, todayLocalISO, altCurrencyTotal, waPhone } from './format'
 
 describe('fmtDate', () => {
   it('keeps the calendar day for date-only values', () => {
@@ -35,6 +35,18 @@ describe('toLocalDate', () => {
   it('passes full ISO timestamps through untouched', () => {
     const iso = '2026-09-23T06:00:00.000Z'
     expect(toLocalDate(iso).toISOString()).toBe(iso)
+  })
+})
+
+describe('todayLocalISO', () => {
+  it('returns the local calendar day instead of the UTC day', () => {
+    // Late local evening: in UTC− zones the UTC day is already tomorrow, so an
+    // implementation based on toISOString() would fail this assertion.
+    expect(todayLocalISO(new Date(2026, 11, 31, 23, 30))).toBe('2026-12-31')
+  })
+
+  it('zero-pads month and day', () => {
+    expect(todayLocalISO(new Date(2026, 0, 5, 12, 0))).toBe('2026-01-05')
   })
 })
 

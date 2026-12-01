@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **Fecha de la nueva factura**: el formulario prellenaba `issueDate` con
+  `new Date().toISOString()`, que devuelve el día UTC. Después de las 18:00 en
+  Nicaragua (UTC−6) el campo arrancaba con la fecha de mañana y esa fecha viajaba al
+  Worker como valor explícito. Ahora usa el día local (`todayLocalISO()`); el default
+  del Worker, además, resuelve el día en la zona de la agencia.
 - **Buscador de clientes**: al elegir un cliente la lista se cerraba y volvía a abrir,
   porque el nombre seleccionado relanzaba la búsqueda debounced; la selección parecía no
   quedar firme. Ahora solo una consulta tecleada busca — la selección, el prellenado y el
