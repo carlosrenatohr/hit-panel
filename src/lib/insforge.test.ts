@@ -20,10 +20,10 @@ const client = vi.hoisted(() => {
         },
       },
     )
-  return { database: { from: () => make(), rpc: () => Promise.resolve(rpc.result) } }
+  return { from: () => make(), rpc: () => Promise.resolve(rpc.result) }
 })
 
-vi.mock('@insforge/sdk', () => ({ createClient: () => client }))
+vi.mock('@supabase/supabase-js', () => ({ createClient: () => client }))
 vi.mock('./customer', () => ({
   customerApi: { list: vi.fn().mockResolvedValue({ rows: [{ id: 'c1' }], count: 1 }) },
 }))

@@ -17,7 +17,7 @@
   "dependencies": {
     "@astrojs/preact": "^5.1.2",
     "@astrojs/tailwind": "^6.0.2",
-    "@insforge/sdk": "^1.0.0",
+    "@supabase/supabase-js": "^2.120.0",
     "astro": "^6.1.9",
     "chart.js": "^4.4.0",
     "lucide-preact": "^0.577.0",
