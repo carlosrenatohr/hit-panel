@@ -4,10 +4,10 @@ import { completePasswordReset, sendPasswordReset } from '../lib/insforge'
 import { Button, Field, inputCls } from './ui'
 
 /**
- * Self-service password reset (InsForge `resetPasswordMethod: "code"`):
- *   1. enter email  → a 6-digit code is emailed
- *   2. enter the code + a new password → done
- * Requires SMTP to be enabled on the InsForge project so the email actually sends.
+ * Self-service password reset (Supabase recovery OTP):
+ *   1. enter email  → a 6-digit recovery code is emailed
+ *   2. enter the code + a new password → verifyOtp('recovery') + updateUser
+ * Requires SMTP configured in Supabase and {{ .Token }} in the reset template.
  */
 export default function ForgotPassword({
   email: initialEmail,
@@ -49,7 +49,7 @@ export default function ForgotPassword({
     setBusy(true)
     setErr(null)
     try {
-      await completePasswordReset(code.trim(), password)
+      await completePasswordReset(email.trim(), code.trim(), password)
       onDone(email.trim())
     } catch {
       setErr('El código es inválido o expiró. Pedí uno nuevo.')

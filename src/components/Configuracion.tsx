@@ -6,7 +6,7 @@ import { configApi } from '../lib/config'
 import { customerApi } from '../lib/customer'
 import type { Customer } from '../lib/customer'
 import type { AgencyInfo, AuditLogEntry, ChargeConcept, CurrencyCode, FreightType, AgencyProfile, PaymentCatalogs, RateCardEntryInput, RateCardInfo, PriceModel } from '../lib/config'
-import { insforge } from '../lib/insforge'
+import { supabase } from '../lib/insforge'
 import { fmtMoney } from '../lib/format'
 import { Button, AlertDialog, Card, ConfirmDialog, Field, Modal, SectionTitle, Spinner, Toast, Tooltip, inputCls } from './ui'
 import { SortableHeader } from './ui/SortableHeader'
@@ -647,16 +647,16 @@ function BrandingTab({ user, canWrite }: { user: SessionUser; canWrite: boolean 
     setError(null)
     try {
       const blob = await downscaleLogo(file)
-      // The key must stay `logos/<slug>.webp`: InsForge dedups an existing key to
-      // `logos/<slug> (2).webp` (spaces/parens), which the Worker's object-key
-      // regex rejects. Delete the current object so the upload reuses the clean key.
-      // A missing object (404) is fine — the key may be stale — only real errors abort.
+      // The key must stay `logos/<slug>.webp` (the Worker validates the object-key
+      // shape and derives the public URL). `upsert` overwrites in place, so a
+      // re-upload never produces `logos/<slug> (2).webp`.
       const key = `logos/${slug}.webp`
-      await removeLogoObject(key)
-      const { data, error: uploadError } = await insforge.storage.from(BRANDING_BUCKET).upload(key, blob)
+      const { data, error: uploadError } = await supabase.storage
+        .from(BRANDING_BUCKET)
+        .upload(key, blob, { upsert: true, contentType: 'image/webp' })
       if (uploadError) throw uploadError
-      if (!data?.url) throw new Error('El logo se subió pero no devolvió URL.')
-      await configApi.updateBranding(slug, { logoKey: data.key })
+      if (!data?.path) throw new Error('El logo se subió pero no devolvió la ruta.')
+      await configApi.updateBranding(slug, { logoKey: data.path })
       window.dispatchEvent(new Event('branding-changed'))
       await load()
     } catch (e) {
@@ -681,10 +681,10 @@ function BrandingTab({ user, canWrite }: { user: SessionUser; canWrite: boolean 
     setUploading(null)
   }
 
-  /** Storage remove treats a missing object as success: a stale/cleaned key must never block upload or removal. */
+  /** Storage remove treats a missing object as success: a stale/cleaned key must never block removal. */
   async function removeLogoObject(key: string) {
-    const { error } = await insforge.storage.from(BRANDING_BUCKET).remove(key)
-    const notFound = error?.statusCode === 404 || error?.error === 'STORAGE_NOT_FOUND' || /Object not found/i.test(String(error?.message ?? ''))
+    const { error } = await supabase.storage.from(BRANDING_BUCKET).remove([key])
+    const notFound = /not found/i.test(String(error?.message ?? ''))
     if (error && !notFound) throw error
   }
 

@@ -11,12 +11,13 @@
     "preview": "astro preview",
     "check": "vitest run && astro check",
     "test": "vitest run",
+    "test:e2e": "playwright test",
     "test:watch": "vitest"
   },
   "dependencies": {
     "@astrojs/preact": "^5.1.2",
     "@astrojs/tailwind": "^6.0.2",
-    "@insforge/sdk": "^1.0.0",
+    "@supabase/supabase-js": "^2.120.0",
     "astro": "^6.1.9",
     "chart.js": "^4.4.0",
     "lucide-preact": "^0.577.0",
@@ -25,9 +26,11 @@
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.4",
+    "@playwright/test": "^1.65.1",
     "@preact/preset-vite": "^2.10.6",
     "@testing-library/jest-dom": "^7.0.0",
     "@testing-library/preact": "^3.2.4",
+    "@types/node": "^22.20.7",
     "jsdom": "^28.1.0",
     "typescript": "^5.6.3",
     "vitest": "^4.1.10"

@@ -237,7 +237,7 @@ export const configApi = {
    */
   proxyPhotoUrl: async (rawUrl: string | null): Promise<string | null> => {
     if (!rawUrl) return null
-    const token = getAccessToken()
+    const token = await getAccessToken()
     if (!token) return null
     try {
       const res = await fetch(`${API_BASE}/api/photo?url=${encodeURIComponent(rawUrl)}`, {
