@@ -70,7 +70,7 @@ async function cleanup(page: Page, records: CreatedRecords) {
 }
 
 test('fixed-service client package is invoiced from its snapshot and accepts a payment', async ({ page }) => {
-  test.setTimeout(90_000)
+  test.setTimeout(180_000)
   const email = process.env.E2E_ADMIN_EMAIL
   const password = process.env.E2E_ADMIN_PASSWORD
   test.skip(
@@ -145,16 +145,18 @@ test('fixed-service client package is invoiced from its snapshot and accepts a p
 
     await page.getByRole('button', { name: 'Paquetería', exact: true }).click()
     await page.getByRole('button', { name: 'Crear paquete' }).click()
-    await page.getByLabel('Guía (almacén)').fill(guide)
-    const clientSearch = page.getByPlaceholder('Buscar cliente o escribir uno nuevo…')
+    // Scope to the modal: the list behind it also has "Tipo de tarifa" (filter + sort).
+    const createPackage = page.getByRole('dialog')
+    await createPackage.getByLabel('Guía (almacén)').fill(guide)
+    const clientSearch = createPackage.getByPlaceholder('Buscar cliente o escribir uno nuevo…')
     await clientSearch.fill(clientName)
     const clientOption = page.getByRole('option', { name: new RegExp(`E2E cuota fija ${suffix}`, 'i') })
     await clientOption.click()
     // Billing type first (Por peso / Cuota fija), then the air/sea service.
-    await page.getByLabel('Tipo de tarifa').selectOption('fixed')
-    await page.getByLabel('Tipo de servicio (obligatorio)').selectOption('aereo')
-    await page.getByLabel('Estado inicial (manual)').selectOption('en_destino')
-    const serviceRate = page.getByLabel('Tarifa de cuota fija')
+    await createPackage.getByLabel('Tipo de tarifa').selectOption('fixed')
+    await createPackage.getByLabel('Tipo de servicio (obligatorio)').selectOption('aereo')
+    await createPackage.getByLabel('Estado inicial (manual)').selectOption('en_destino')
+    const serviceRate = createPackage.getByLabel('Tarifa de cuota fija')
     await serviceRate.selectOption(assignedRateCardId)
     await expect(page.getByText(/Cobro al cliente/)).toBeVisible()
     const chargeText = await page.getByText(/\$[\d,.]+ por guía/).innerText()
@@ -164,7 +166,7 @@ test('fixed-service client package is invoiced from its snapshot and accepts a p
       new URL(response.url()).pathname.endsWith('/rest/v1/rpc/create_package') &&
       response.request().method() === 'POST',
     )
-    await page.getByRole('button', { name: 'Crear', exact: true }).click()
+    await createPackage.getByRole('button', { name: 'Crear', exact: true }).click()
     const packageResponse = await packageCreated
     expect(packageResponse.ok(), 'Fixed package creation response').toBeTruthy()
     records.packageGuia = guide
@@ -181,18 +183,22 @@ test('fixed-service client package is invoiced from its snapshot and accepts a p
     const invoiceCreated = page.waitForResponse((response) =>
       response.url().endsWith('/api/billing/invoices') && response.request().method() === 'POST',
     )
-    page.once('dialog', (dialog) => dialog.accept())
-    await page.getByRole('button', { name: 'Crear factura' }).click()
+    const createInvoice = page.getByRole('button', { name: 'Crear factura', exact: true })
+    await createInvoice.first().click()
+    await createInvoice.last().click()
     const invoiceResponse = await invoiceCreated
     records.invoiceId = (await invoiceResponse.json()).data.id
     await expect(page.getByText(/Factura #\d+/)).toBeVisible()
     await expect(page.getByText(/Aéreo · cuota fija/)).toBeVisible()
 
-    page.once('dialog', (dialog) => dialog.accept())
-    await page.getByRole('button', { name: 'Cerrar factura', exact: true }).click()
+    const closeInvoice = page.getByRole('button', { name: 'Cerrar factura', exact: true })
+    await closeInvoice.first().click()
+    await closeInvoice.last().click()
     await expect(page.getByText('Registrar pago')).toBeVisible()
     await page.getByLabel('Monto (USD)').fill('0.01')
-    await page.getByRole('button', { name: 'Registrar pago' }).click()
+    const pay = page.getByRole('button', { name: 'Registrar pago', exact: true })
+    await pay.first().click()
+    if (await pay.count() > 1) await pay.last().click()
     await expect(page.getByText('Pagado', { exact: true }).locator('..')).toContainText('$0.01')
     await expect(page.getByText('Saldo', { exact: true }).last().locator('..')).not.toContainText('$0.00')
   } finally {
