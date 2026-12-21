@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Fecha de la nueva factura**: el formulario prellenaba `issueDate` con
+  `new Date().toISOString()`, que devuelve el día UTC. Después de las 18:00 en
+  Nicaragua (UTC−6) el campo arrancaba con la fecha de mañana y esa fecha viajaba al
+  Worker como valor explícito. Ahora usa el día local (`todayLocalISO()`); el default
+  del Worker, además, resuelve el día en la zona de la agencia.
+- **Buscador de clientes**: al elegir un cliente la lista se cerraba y volvía a abrir,
+  porque el nombre seleccionado relanzaba la búsqueda debounced; la selección parecía no
+  quedar firme. Ahora solo una consulta tecleada busca — la selección, el prellenado y el
+  limpiado dejan la lista cerrada hasta que el staff vuelva a escribir.
+- **Tarifa especial del cliente visible por defecto**: al elegir cliente, prellenar desde
+  el paquete o editar un borrador, la tarjeta asignada al cliente aparece seleccionada en
+  «Tarifa» y la vista previa usa esa tarifa. Antes el selector decía «(tarifa del cliente)»
+  y el preview caía a la primera tarjeta de la agencia, aunque el Worker sí cobrara la
+  tarifa del cliente. Al editar se conserva la tarjeta que fijó el precio de cada línea.
+- **Tier de la tarjeta**: al aplicar la tarjeta del cliente la línea arranca con el tier de
+  esa tarjeta; antes nacía en `REGULAR` y el selector «Tier» quedaba vacío cuando la
+  tarjeta usaba otro nombre (p. ej. `VIP`).
+- **Factura individual con la tarifa del cliente**: el detalle del paquete prellena la
+  factura con el `clientId` y el nombre canónico del cliente asignado; el formulario
+  envía el id y la vista previa usa su tarjeta de tarifa por defecto en vez del
+  catálogo general.
+
 ## [0.5.0] — 2026-09-29
 
 ### Added

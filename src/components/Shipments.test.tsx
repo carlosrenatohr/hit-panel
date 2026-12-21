@@ -4,6 +4,7 @@ import Shipments from './Shipments';
 import { listPackages, getProviders, createPackage, getTagsForPackages, type ListFilters } from '../lib/insforge';
 import type { Pkg } from '../lib/types';
 import { customerApi } from '../lib/customer';
+import { billingApi } from '../lib/billing';
 import { bumpData, bumpList } from '../lib/dataVersion';
 
 // The create modal now requires a client (typed → created at submit), a
@@ -97,7 +98,15 @@ vi.mock('../lib/insforge', () => ({
   getTagsForPackages: vi.fn().mockResolvedValue({}),
   exportPackages: vi.fn().mockResolvedValue(mockPkgs),
   createPackage: vi.fn().mockResolvedValue({ id: 'p-1', almacen_id: '123', organization_id: 'hit' }),
+  pricingKindAvailability: vi.fn().mockResolvedValue({ mixed: false }),
 }));
+
+// RLS is default-deny on `invoices`, so the list reads the link + status from the
+// Worker. Spread the real module: Shipments also uses billingApi for bulk actions.
+vi.mock('../lib/billing', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../lib/billing')>();
+  return { ...actual, billingApi: { ...actual.billingApi, invoiceLinks: vi.fn() } };
+});
 
 vi.mock('../lib/customer', () => ({
   customerApi: {
@@ -106,11 +115,21 @@ vi.mock('../lib/customer', () => ({
   },
 }));
 
+// Flexible pricing is feature-gated at runtime: the component imports this
+// module dynamically, so tests control the flag and the fixed cards from here.
+vi.mock('../lib/config', () => ({
+  configApi: {
+    features: vi.fn().mockResolvedValue({ flexiblePricing: false }),
+    listRateCards: vi.fn().mockResolvedValue({ cards: [] }),
+  },
+}));
+
 const mockUser = { id: 'u-1', email: 'admin@hit-cargo.com', role: 'admin' as const, name: 'Admin', agency: 'hit' as const };
 
 describe('Shipments', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(billingApi.invoiceLinks).mockResolvedValue({ links: [] });
   });
 
   it('renders the shipments table with packages', async () => {
@@ -341,6 +360,7 @@ describe('Shipments', () => {
     fireEvent.input(screen.getByPlaceholderText(/Ej: 25001234/), { target: { value: '25009999' } });
     await pickNewClientAndService();
     fireEvent.click(screen.getByRole('button', { name: 'Crear' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirmar y crear' }));
 
     await waitFor(() => {
       expect(vi.mocked(createPackage)).toHaveBeenCalledWith(expect.objectContaining({ providerCode: 'global_connection' }));
@@ -363,6 +383,7 @@ describe('Shipments', () => {
     fireEvent.input(screen.getByPlaceholderText(/Ej: 25001234/), { target: { value: '25008888' } });
     await pickNewClientAndService();
     fireEvent.click(screen.getByRole('button', { name: 'Crear' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirmar y crear' }));
 
     await waitFor(() => {
       expect(vi.mocked(createPackage)).toHaveBeenCalledWith(expect.objectContaining({ providerCode: 'global_connection' }));
@@ -382,9 +403,34 @@ describe('Shipments', () => {
     fireEvent.input(screen.getByPlaceholderText(/Ej: 25001234/), { target: { value: '25006666' } });
     await pickNewClientAndService();
     fireEvent.click(screen.getByRole('button', { name: 'Crear' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirmar y crear' }));
 
     await waitFor(() => expect(screen.getByText(/no está habilitado para tu agencia/)).toBeTruthy());
     expect(screen.getByText('Crear paquete manual')).toBeTruthy();
+  });
+
+  it('crea el cliente una sola vez aunque falle el paquete y el reintento lo reutiliza', async () => {
+    vi.mocked(getProviders).mockResolvedValue([{ id: 'g1', code: 'global_connection', name: 'Global Connection', isDefault: true }]);
+    vi.mocked(createPackage).mockRejectedValueOnce(new Error('La base rechazó el alta del paquete (42P10).'));
+    render(<Shipments user={mockUser} onOpen={() => {}} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Crear paquete' }));
+    fireEvent.input(screen.getByPlaceholderText(/Ej: 25001234/), { target: { value: '25007777' } });
+    await pickNewClientAndService();
+    fireEvent.click(screen.getByRole('button', { name: 'Crear' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirmar y crear' }));
+
+    // First attempt: client created, package rejected.
+    await waitFor(() => expect(screen.getByText(/42P10/)).toBeTruthy());
+    expect(vi.mocked(customerApi.create)).toHaveBeenCalledTimes(1);
+    const firstClientId = vi.mocked(createPackage).mock.calls[0][0].clientId;
+
+    // Retry from the same form: the created client is reused, never re-created.
+    fireEvent.click(screen.getByRole('button', { name: 'Crear' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirmar y crear' }));
+    await waitFor(() => expect(vi.mocked(createPackage)).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(customerApi.create)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(createPackage).mock.calls[1][0].clientId).toBe(firstClientId);
   });
 
   it('blocks creation until a client and a service type are set', async () => {
@@ -439,11 +485,51 @@ describe('Shipments', () => {
     // not fall a day behind by parsing as UTC midnight.
     fireEvent.change(screen.getByLabelText('Fecha de recepción (opcional)'), { target: { value: '2026-09-23' } });
     fireEvent.click(screen.getByRole('button', { name: 'Crear' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirmar y crear' }));
 
     await waitFor(() => expect(vi.mocked(customerApi.create)).toHaveBeenCalledWith({ name: 'Ana P' }));
     await waitFor(() =>
       expect(vi.mocked(createPackage)).toHaveBeenCalledWith(
-        expect.objectContaining({ almacenId: '25001234', clientId: 'client-created-id', status: 'en_almacen', serviceType: 'aereo', receivedAt: expect.stringMatching(/^2026-09-23T/) }),
+        expect.objectContaining({ almacenId: '25001234', clientId: 'client-created-id', status: 'en_almacen', serviceType: 'aereo', pricingKind: 'weight', rateCardId: null, receivedAt: expect.stringMatching(/^2026-09-23T/) }),
+      ),
+    );
+  });
+
+  it('sends the operator billing kind so a weight package never lands as fixed', async () => {
+    const { configApi } = await import('../lib/config');
+    vi.mocked(configApi.features).mockResolvedValue({ flexiblePricing: true } as never);
+    vi.mocked(configApi.listRateCards).mockResolvedValue({
+      cards: [{ id: 'rc-fixed', name: 'Fija estándar', pricingKind: 'fixed', isDefault: true, currentVersion: { entries: [] } }],
+    } as never);
+    vi.mocked(getProviders).mockResolvedValue([{ id: 'g1', code: 'global_connection', name: 'Global Connection', isDefault: true }]);
+    render(<Shipments user={mockUser} onOpen={() => {}} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Crear paquete' }));
+    fireEvent.input(screen.getByPlaceholderText(/Ej: 25001234/), { target: { value: '25007777' } });
+    await pickNewClientAndService();
+
+    // Weight is the default: no rate card rides along.
+    fireEvent.click(screen.getByRole('button', { name: 'Crear' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirmar y crear' }));
+    await waitFor(() =>
+      expect(vi.mocked(createPackage)).toHaveBeenCalledWith(
+        expect.objectContaining({ serviceType: 'aereo', pricingKind: 'weight', rateCardId: null }),
+      ),
+    );
+
+    // Switching to fixed sends the pick explicitly (the RPC only resolves a
+    // fixed card when the form says fixed).
+    vi.mocked(createPackage).mockClear();
+    await waitFor(() => expect(screen.queryByText('Crear paquete manual')).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'Crear paquete' }));
+    fireEvent.input(screen.getByPlaceholderText(/Ej: 25001234/), { target: { value: '25008888' } });
+    await pickNewClientAndService();
+    fireEvent.change(await screen.findByDisplayValue('Por peso'), { target: { value: 'fixed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Crear' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirmar y crear' }));
+    await waitFor(() =>
+      expect(vi.mocked(createPackage)).toHaveBeenCalledWith(
+        expect.objectContaining({ pricingKind: 'fixed', rateCardId: 'rc-fixed' }),
       ),
     );
   });
@@ -459,6 +545,7 @@ describe('Shipments', () => {
     fireEvent.input(screen.getByPlaceholderText(/Ej: 25001234/), { target: { value: '25003333' } });
     await pickNewClientAndService();
     fireEvent.click(screen.getByRole('button', { name: 'Crear' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirmar y crear' }));
 
     await waitFor(() => expect(vi.mocked(createPackage)).toHaveBeenCalled());
 
@@ -494,6 +581,7 @@ describe('Shipments', () => {
     fireEvent.change(screen.getByDisplayValue('Seleccionar…'), { target: { value: 'maritimo' } });
     fireEvent.input(screen.getByPlaceholderText('0.0'), { target: { value: '3.1' } });
     fireEvent.click(screen.getByRole('button', { name: 'Crear' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirmar y crear' }));
 
     await waitFor(() =>
       expect(vi.mocked(createPackage)).toHaveBeenCalledWith(expect.objectContaining({ clientId: 'c1', serviceType: 'maritimo' })),
@@ -546,6 +634,23 @@ describe('Shipments', () => {
     expect(vi.mocked(getTagsForPackages)).toHaveBeenCalledWith(['1', '2']);
   });
 
+  it('muestra el tipo de tarifa como icono para paquetes fijos y por peso', async () => {
+    const original = vi.mocked(listPackages).getMockImplementation();
+    vi.mocked(listPackages).mockImplementation(async () => ({
+      rows: [
+        { ...mockPkgs[0], pricing_kind: 'fixed' },
+        { ...mockPkgs[1], pricing_kind: 'weight' },
+      ] as unknown as Pkg[],
+      count: 2,
+    }));
+    render(<Shipments user={mockUser} onOpen={() => {}} />);
+    await waitFor(() => expect(screen.getAllByText('910500').length).toBeGreaterThan(0));
+
+    expect(screen.getAllByLabelText('Cuota fija por carga').length).toBeGreaterThan(0);
+    expect(screen.getAllByLabelText('Tarifa por peso').length).toBeGreaterThan(0);
+    vi.mocked(listPackages).mockImplementation(original!);
+  });
+
   it('ya no dibuja el lápiz de estado manual (tabla ni tarjeta móvil)', async () => {
     const original = vi.mocked(listPackages).getMockImplementation();
     vi.mocked(listPackages).mockImplementation(async () => ({
@@ -560,4 +665,152 @@ describe('Shipments', () => {
     vi.mocked(listPackages).mockImplementation(original!);
   });
 
+
+  it('shows the billing kind as an icon and marks a paid invoice green', async () => {
+    const original = vi.mocked(listPackages).getMockImplementation();
+    vi.mocked(listPackages).mockResolvedValue({
+      rows: [
+        { ...mockPkgs[0], id: 'p-fixed', almacen_id: 'G-FIX', referencia_name: 'Ana', effective_status: 'entregado', client_id: 'c1', pricing_kind: 'fixed', invoice_packages: [{ invoice_id: 'i1', active: true, invoices: { status: 'PAID' } }] },
+        { ...mockPkgs[0], id: 'p-weight', almacen_id: 'G-W', referencia_name: 'Luis', effective_status: 'entregado', client_id: 'c2', pricing_kind: 'weight', invoice_packages: [] },
+      ],
+      count: 2,
+    } as never);
+    render(<Shipments user={mockUser} onOpen={() => {}} />);
+
+    await screen.findAllByText('G-FIX');
+    expect(screen.getAllByLabelText('Cuota fija por carga').length).toBeGreaterThan(0);
+    expect(screen.getAllByLabelText('Tarifa por peso').length).toBeGreaterThan(0);
+
+    const paid = screen.getAllByLabelText('Factura pagada');
+    expect(paid.length).toBeGreaterThan(0);
+    expect(paid[0].className).toContain('text-emerald-600');
+
+    vi.mocked(listPackages).mockImplementation(original!);
+  });
+
+
+  it('marks the invoice green with the status the Worker returns (RLS blocks the embed)', async () => {
+    const original = vi.mocked(listPackages).getMockImplementation();
+    // The PostgREST embed comes back null for every row: no invoice data at all.
+    vi.mocked(listPackages).mockResolvedValue({
+      rows: [
+        { ...mockPkgs[0], id: 'p-paid', almacen_id: 'G-PAID', referencia_name: 'Ana', invoice_packages: [] },
+        { ...mockPkgs[0], id: 'p-open', almacen_id: 'G-OPEN', referencia_name: 'Luis', invoice_packages: [] },
+      ],
+      count: 2,
+    } as never);
+    vi.mocked(billingApi.invoiceLinks).mockResolvedValue({
+      links: [
+        { packageId: 'p-paid', invoiceId: 'inv-13', status: 'PAID' },
+        { packageId: 'p-open', invoiceId: 'inv-14', status: 'ISSUED' },
+      ],
+    });
+    render(<Shipments user={mockUser} onOpen={() => {}} />);
+
+    await screen.findAllByText('G-PAID');
+    const paid = await screen.findAllByLabelText('Factura pagada');
+    expect(paid.length).toBeGreaterThan(0);
+    expect(paid[0].className).toContain('text-emerald-600');
+    // The issued one stays on the neutral tone.
+    expect(screen.getAllByLabelText('Ver factura').length).toBeGreaterThan(0);
+
+    vi.mocked(listPackages).mockImplementation(original!);
+  });
+
+  it('asks before discarding a manually typed package', async () => {
+    render(<Shipments user={mockUser} onOpen={() => {}} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Crear paquete' }));
+    fireEvent.input(screen.getByPlaceholderText(/Ej: 25001234/), { target: { value: '25009999' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }));
+    const dialog = await screen.findByRole('dialog', { name: '¿Descartar los datos del paquete?' });
+    expect(screen.getByText('Crear paquete manual')).toBeTruthy();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Descartar y salir' }));
+    await waitFor(() => expect(screen.queryByText('Crear paquete manual')).toBeNull());
+  });
+
+  it('sorts from the column headers, toggling ASC/DESC with one active column', async () => {
+    render(<Shipments user={mockUser} onOpen={() => {}} />);
+    await screen.findAllByText('910500');
+
+    // No global sort selector anymore.
+    expect(screen.queryByRole('combobox', { name: 'Ordenar por' })).toBeNull();
+    // Default view: Estado (status_rank) ascending.
+    expect(screen.getByRole('columnheader', { name: /Estado/ }).getAttribute('aria-sort')).toBe('ascending');
+
+    const lastCall = () => vi.mocked(listPackages).mock.calls[vi.mocked(listPackages).mock.calls.length - 1][0];
+
+    // Inactive header → ASC on the first click.
+    fireEvent.click(screen.getByRole('button', { name: 'Ordenar por Recibido Miami' }));
+    await waitFor(() => expect(lastCall()).toMatchObject({ sortCol: 'received_at', ascending: true }));
+    expect(screen.getByRole('columnheader', { name: /Recibido Miami/ }).getAttribute('aria-sort')).toBe('ascending');
+    expect(screen.getByRole('columnheader', { name: /Estado/ }).getAttribute('aria-sort')).toBe('none');
+
+    // Same header → DESC.
+    fireEvent.click(screen.getByRole('button', { name: 'Ordenar por Recibido Miami' }));
+    await waitFor(() => expect(lastCall()).toMatchObject({ sortCol: 'received_at', ascending: false }));
+    expect(screen.getByRole('columnheader', { name: /Recibido Miami/ }).getAttribute('aria-sort')).toBe('descending');
+
+    // Money column: sortable like any other (server-side numeric order). Labelled
+    // «Monto» because «Carga» already names the weight/pieces column.
+    fireEvent.click(screen.getByRole('button', { name: 'Ordenar por Monto' }));
+    await waitFor(() => expect(lastCall()).toMatchObject({ sortCol: 'customer_charge', ascending: true }));
+    expect(screen.getByRole('columnheader', { name: /Monto/ }).getAttribute('aria-sort')).toBe('ascending');
+    expect(screen.getByRole('columnheader', { name: /Recibido Miami/ }).getAttribute('aria-sort')).toBe('none');
+  });
+
+  it('renders Estado as dot + icon with the label in the tooltip, not repeated as text', async () => {
+    render(<Shipments user={mockUser} onOpen={() => {}} />);
+    const cells = await screen.findAllByRole('img', { name: 'Entregado' });
+    const cell = cells[0].closest('td')!;
+    expect(cell.querySelector('span.rounded-full')).toBeTruthy();
+    expect(cell.querySelector('svg')).toBeTruthy();
+    // The status label only lives in the tooltip: no duplicated text in the row.
+    const tooltip = cell.querySelector('[role="tooltip"]')!;
+    expect(tooltip.textContent).toBe('Entregado');
+    expect(cell.textContent).toBe(tooltip.textContent);
+    expect(screen.getAllByRole('tooltip', { name: 'Entregado' }).length).toBeGreaterThan(0);
+  });
+
+  it('hides the provider filter when the agency has only one provider', async () => {
+    vi.mocked(getProviders).mockResolvedValue([{ id: 'g1', code: 'global_connection', name: 'Global Connection', isDefault: true }]);
+    render(<Shipments user={mockUser} onOpen={() => {}} />);
+    await screen.findAllByText('910500');
+    expect(screen.queryByLabelText('Filtrar por proveedor')).toBeNull();
+  });
+
+  it('shows the tariff filter only when the agency mixes billing kinds', async () => {
+    const insforge = await import('../lib/insforge');
+    vi.mocked(insforge.pricingKindAvailability).mockResolvedValue({ mixed: false });
+    render(<Shipments user={mockUser} onOpen={() => {}} />);
+    await screen.findAllByText('910500');
+    expect(screen.queryByLabelText('Filtrar por tipo de tarifa')).toBeNull();
+  });
+
+  it('filters by tariff kind when the agency has both kinds', async () => {
+    const insforge = await import('../lib/insforge');
+    vi.mocked(insforge.pricingKindAvailability).mockResolvedValue({ mixed: true });
+    render(<Shipments user={mockUser} onOpen={() => {}} />);
+    const kind = await screen.findByLabelText('Filtrar por tipo de tarifa');
+    fireEvent.change(kind, { target: { value: 'fixed' } });
+    await waitFor(() => {
+      const last = vi.mocked(listPackages).mock.calls[vi.mocked(listPackages).mock.calls.length - 1][0];
+      expect(last.pricingKind).toBe('fixed');
+    });
+    // Same width as every other filter control: a narrower select left the row
+    // misaligned when another filter was hidden.
+    expect((kind as HTMLSelectElement).className).not.toContain('max-w-40');
+  });
+
+  it('renders the service as a single-tone Lucide icon', async () => {
+    render(<Shipments user={mockUser} onOpen={() => {}} />);
+    await screen.findAllByText('910500');
+    const air = screen.getAllByLabelText('Aéreo');
+    const sea = screen.getAllByLabelText('Marítimo');
+    expect(air.length).toBeGreaterThan(0);
+    expect(sea.length).toBeGreaterThan(0);
+    expect(air[0].className).toContain('text-slate-500');
+    expect(sea[0].className).toContain('text-slate-500');
+  });
 });

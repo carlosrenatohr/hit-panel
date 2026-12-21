@@ -4,7 +4,9 @@ import { billingApi, type DateRangeSummary, type FreightType, type InvoiceFilter
 import { bumpData, useDataVersion, useFetchGate } from '../../lib/dataVersion'
 import { downloadCSV, fmtDate, fmtUsd, INVOICE_STATUS_LABEL, INVOICE_STATUS_ORDER, INVOICE_STATUS_SOFT, toCSV } from '../../lib/format'
 import type { Role } from '../../lib/types'
-import { Button, Card, IconButton, inputCls, SectionTitle, Spinner } from '../ui'
+import { Button, Card, ConfirmDialog, IconButton, inputCls, SectionTitle, Spinner } from '../ui'
+import { SortableHeader } from '../ui/SortableHeader'
+import { DEFAULT_PAGE_SIZE, Pagination, type PageSize } from '../ui/Pagination'
 import { DateRangePicker } from '../DateRangePicker'
 import { InvoiceDaysBadge } from './badges'
 import BillingReports from './BillingReports'
@@ -20,25 +22,9 @@ const TABS: { key: Tab; label: string }[] = [
   { key: 'excepciones', label: 'Excepciones' },
 ]
 
-const PAGE_SIZE = 25
-
 // Year options: the current year and the two before it — no hardcoded list to
 // bump every January.
 const YEAR_OPTIONS = Array.from({ length: 3 }, (_, i) => new Date().getUTCFullYear() - i)
-
-function pageWindow(current: number, total: number): (number | '…')[] {
-  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1)
-  const keep = new Set([1, total, current, current - 1, current + 1])
-  const sorted = [...keep].filter((p) => p >= 1 && p <= total).sort((a, b) => a - b)
-  const out: (number | '…')[] = []
-  let prev = 0
-  for (const p of sorted) {
-    if (p - prev > 1) out.push('…')
-    out.push(p)
-    prev = p
-  }
-  return out
-}
 
 export default function Facturacion({ role }: { role: Role }) {
   const canWrite = role === 'admin' || role === 'billing'
@@ -46,6 +32,7 @@ export default function Facturacion({ role }: { role: Role }) {
   const [searchInput, setSearchInput] = useState('')
   const [filters, setFilters] = useState<InvoiceFilters>({})
   const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState<PageSize>(DEFAULT_PAGE_SIZE)
   const [rows, setRows] = useState<InvoiceListRow[]>([])
   const [count, setCount] = useState(0)
   const [err, setErr] = useState<string | null>(null)
@@ -55,7 +42,7 @@ export default function Facturacion({ role }: { role: Role }) {
   const [rev, setRev] = useState(0)
   const dataRev = useDataVersion('invoices', 'packages')
   // Gate: refetch del bus con la misma query → swap silencioso, sin spinner.
-  const listKey = JSON.stringify([filters, page, rev])
+  const listKey = JSON.stringify([filters, page, pageSize, rev])
   const { loading, begin: beginList, done: doneList } = useFetchGate(listKey)
 
   const [showForm, setShowForm] = useState(false)
@@ -85,6 +72,19 @@ export default function Facturacion({ role }: { role: Role }) {
     setRev((v) => v + 1)
   }
 
+  // Header sorting: one column at a time, owned by the filters the list query
+  // already sends (changing the order returns to page 1, like a filter).
+  const activeSort = filters.sort ?? 'invoice_number'
+  const activeAscending = filters.ascending ?? false
+  const applySort = (field: string, ascending: boolean) => {
+    setFilters((f) => ({ ...f, sort: field as InvoiceFilters['sort'], ascending }))
+    setPage(1)
+  }
+  // The default order (newest invoice first) is a real sort too: aria-sort has
+  // to describe what the table is actually showing, not just the clicked state.
+  const sortState = (field: string): 'ascending' | 'descending' | 'none' =>
+    activeSort === field ? (activeAscending ? 'ascending' : 'descending') : 'none'
+
   // Single fetch pipeline: the effect owns the request, its cleanup cancels the
   // previous in-flight one, so a slow response can never overwrite a newer one.
   useEffect(() => {
@@ -92,7 +92,7 @@ export default function Facturacion({ role }: { role: Role }) {
     let cancelled = false
     setErr(null)
     billingApi
-      .listInvoices({ ...filters, page, pageSize: PAGE_SIZE })
+      .listInvoices({ ...filters, page, pageSize })
       .then((r) => {
         if (cancelled) return
         setRows(r.rows)
@@ -154,8 +154,10 @@ export default function Facturacion({ role }: { role: Role }) {
     }
   }
 
+  /** Destructive row actions ask through the shared dialog, never window.confirm. */
+  const [pending, setPending] = useState<{ kind: 'close' | 'void' | 'archive'; row: InvoiceListRow } | null>(null)
+
   async function runRowClose(r: InvoiceListRow) {
-    if (!confirm(`¿Cerrar la factura #${r.invoiceNumber}? Pasará de borrador a emitida y sus líneas, montos y guías quedarán bloqueados.`)) return
     setActionId(r.id)
     try {
       const v = await billingApi.closeInvoice(r.id)
@@ -170,7 +172,6 @@ export default function Facturacion({ role }: { role: Role }) {
   }
 
   async function runRowVoid(r: InvoiceListRow) {
-    if (!confirm(`¿Anular la factura #${r.invoiceNumber}? Se liberarán los paquetes enlazados y el documento quedará como inválido. No se puede deshacer.`)) return
     setActionId(r.id)
     try {
       const v = await billingApi.voidInvoice(r.id, 'Anulada desde la lista')
@@ -185,7 +186,6 @@ export default function Facturacion({ role }: { role: Role }) {
   }
 
   async function runRowArchive(r: InvoiceListRow) {
-    if (!confirm(`¿Archivar la factura #${r.invoiceNumber}? Dejará de aparecer en la lista y reportes, y sus paquetes enlazados se liberán para volver a facturar. No se puede deshacer.`)) return
     setActionId(r.id)
     try {
       await billingApi.archiveInvoice(r.id, 'Archivada desde la lista')
@@ -200,7 +200,6 @@ export default function Facturacion({ role }: { role: Role }) {
     }
   }
 
-  const totalPages = Math.max(1, Math.ceil(count / PAGE_SIZE))
 
   return (
     <div class="space-y-4">
@@ -269,7 +268,7 @@ export default function Facturacion({ role }: { role: Role }) {
             <div class="flex flex-wrap gap-4 text-sm">
               <span><span class="text-gray-400">Facturas </span><b>{close.invoices}</b></span>
               <span><span class="text-gray-400">Ingresos </span><b>{fmtUsd(close.revenue)}</b></span>
-              <span><span class="text-gray-400">Ganancia </span><b class="text-green-700">{fmtUsd(close.profit)}</b></span>
+              <span><span class="text-gray-400">Utilidad </span><b class="text-green-700">{fmtUsd(close.profit)}</b></span>
               <span><span class="text-gray-400">Por cobrar </span><b class="text-yellow-700">{fmtUsd(close.receivables)}</b></span>
               <span class="text-gray-400">✈️ {fmtUsd(close.byFreight.AIR.revenue)} · 🚢 {fmtUsd(close.byFreight.MAR.revenue)}</span>
             </div>
@@ -284,7 +283,7 @@ export default function Facturacion({ role }: { role: Role }) {
             <span class="font-medium text-gray-600">Resumen del periodo</span>
             <span><span class="text-gray-400">Facturas </span><b>{summary.invoices}</b></span>
             <span><span class="text-gray-400">Ingresos </span><b>{fmtUsd(summary.revenue)}</b></span>
-            <span><span class="text-gray-400">Ganancia </span><b class="text-green-700">{fmtUsd(summary.profit)}</b></span>
+            <span><span class="text-gray-400">Utilidad </span><b class="text-green-700">{fmtUsd(summary.profit)}</b></span>
             <span><span class="text-gray-400">Por cobrar </span><b class="text-yellow-700">{fmtUsd(summary.receivables)}</b></span>
             <span class="text-gray-400">✈️ {fmtUsd(summary.byFreight.AIR.revenue)} · 🚢 {fmtUsd(summary.byFreight.MAR.revenue)}</span>
           </div>
@@ -307,11 +306,21 @@ export default function Facturacion({ role }: { role: Role }) {
             <table class="w-full text-left text-sm">
               <thead>
                 <tr class="border-b border-gray-100 text-xs uppercase tracking-wide text-gray-400">
-                  <th class="px-4 py-2">Factura</th>
-                  <th class="px-4 py-2">Cliente</th>
-                  <th class="px-4 py-2">Fecha</th>
-                  <th class="px-4 py-2">Estado</th>
-                  <th class="px-4 py-2 text-right">Total</th>
+                  <th class="px-4 py-2" aria-sort={sortState('invoice_number')}>
+                    <SortableHeader label="Factura" field="invoice_number" sortCol={activeSort} ascending={activeAscending} onSort={applySort} />
+                  </th>
+                  <th class="px-4 py-2" aria-sort={sortState('client')}>
+                    <SortableHeader label="Cliente" field="client" sortCol={activeSort} ascending={activeAscending} onSort={applySort} />
+                  </th>
+                  <th class="px-4 py-2" aria-sort={sortState('date')}>
+                    <SortableHeader label="Fecha" field="date" sortCol={activeSort} ascending={activeAscending} onSort={applySort} />
+                  </th>
+                  <th class="px-4 py-2" aria-sort={sortState('status')}>
+                    <SortableHeader label="Estado" field="status" sortCol={activeSort} ascending={activeAscending} onSort={applySort} />
+                  </th>
+                  <th class="px-4 py-2 text-right" aria-sort={sortState('total')}>
+                    <SortableHeader label="Total" field="total" sortCol={activeSort} ascending={activeAscending} onSort={applySort} align="end" />
+                  </th>
                   <th class="px-4 py-2 text-right">Saldo</th>
                   <th class="px-4 py-2 text-right">Acciones</th>
                 </tr>
@@ -334,9 +343,9 @@ export default function Facturacion({ role }: { role: Role }) {
                         busy={actionId === r.id}
                         onView={() => setDetailId(r.id)}
                         onEdit={() => setEditingId(r.id)}
-                        onClose={() => void runRowClose(r)}
-                        onVoid={() => void runRowVoid(r)}
-                        onArchive={() => void runRowArchive(r)}
+                        onClose={() => setPending({ kind: 'close', row: r })}
+                        onVoid={() => setPending({ kind: 'void', row: r })}
+                        onArchive={() => setPending({ kind: 'archive', row: r })}
                       />
                     </td>
                   </tr>
@@ -345,17 +354,15 @@ export default function Facturacion({ role }: { role: Role }) {
             </table>
           </div>
         )}
-        {totalPages > 1 && (
-          <div class="flex items-center justify-center gap-1 border-t border-gray-100 p-3">
-            {pageWindow(page, totalPages).map((p, i) =>
-              p === '…' ? (
-                <span key={`e${i}`} class="px-2 text-gray-400">…</span>
-              ) : (
-                <button key={p} onClick={() => setPage(p)} class={`h-8 w-8 rounded-lg text-sm ${p === page ? 'bg-primary text-white' : 'text-gray-600 hover:bg-gray-100'}`}>{p}</button>
-              ),
-            )}
-          </div>
-        )}
+        <Pagination
+          page={page}
+          count={count}
+          pageSize={pageSize}
+          onPageChange={setPage}
+          onPageSizeChange={(size) => { setPageSize(size); setPage(1) }}
+          noun={count === 1 ? 'factura' : 'facturas'}
+          disabled={loading}
+        />
       </Card>
         </div>
       )}
@@ -384,6 +391,36 @@ export default function Facturacion({ role }: { role: Role }) {
         />
       )}
       {detailId && <InvoiceDetail id={detailId} canWrite={canWrite} onClose={() => setDetailId(null)} onChanged={reload} />}
+
+      <ConfirmDialog
+        open={pending !== null}
+        onClose={() => setPending(null)}
+        onConfirm={() => {
+          const p = pending
+          setPending(null)
+          if (!p) return
+          if (p.kind === 'close') void runRowClose(p.row)
+          else if (p.kind === 'void') void runRowVoid(p.row)
+          else void runRowArchive(p.row)
+        }}
+        variant={pending?.kind === 'close' ? 'warning' : 'danger'}
+        title={
+          pending?.kind === 'close'
+            ? 'Cerrar factura'
+            : pending?.kind === 'void'
+              ? 'Anular factura'
+              : 'Archivar factura'
+        }
+        confirmLabel={pending?.kind === 'close' ? 'Cerrar factura' : pending?.kind === 'void' ? 'Anular factura' : 'Archivar factura'}
+        loading={actionId !== null}
+        message={
+          pending?.kind === 'close'
+            ? `¿Cerrar la factura #${pending.row.invoiceNumber}? Pasará de borrador a emitida y sus líneas, montos y guías quedarán bloqueados.`
+            : pending?.kind === 'void'
+              ? `¿Anular la factura #${pending?.row.invoiceNumber}? Se liberarán los paquetes enlazados y el documento quedará como inválido. No se puede deshacer.`
+              : `¿Archivar la factura #${pending?.row.invoiceNumber}? Dejará de aparecer en la lista y reportes, y sus paquetes enlazados se liberarán para volver a facturar. No se puede deshacer.`
+        }
+      />
     </div>
   )
 }

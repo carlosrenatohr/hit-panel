@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'preact/hooks'
 import type { ComponentChildren } from 'preact'
-import { Ban, Upload, Building2, Table2, ScrollText, Save, Plus, Trash2, Pencil, UserCheck, X } from 'lucide-preact'
+import { Ban, Upload, Building2, Table2, ScrollText, Save, Plus, Trash2, Pencil, UserCheck, X, CheckCircle2 } from 'lucide-preact'
 import type { SessionUser } from '../lib/types'
 import { configApi } from '../lib/config'
 import { customerApi } from '../lib/customer'
 import type { Customer } from '../lib/customer'
 import type { AgencyInfo, AuditLogEntry, ChargeConcept, CurrencyCode, FreightType, AgencyProfile, PaymentCatalogs, RateCardEntryInput, RateCardInfo, PriceModel } from '../lib/config'
-import { insforge } from '../lib/insforge'
+import { supabase } from '../lib/insforge'
 import { fmtMoney } from '../lib/format'
-import { Button, Card, ConfirmDialog, Field, Modal, SectionTitle, Spinner, inputCls } from './ui'
+import { Button, AlertDialog, Card, ConfirmDialog, Field, Modal, SectionTitle, Spinner, Toast, Tooltip, inputCls } from './ui'
+import { SortableHeader } from './ui/SortableHeader'
+import { DEFAULT_PAGE_SIZE, Pagination, type PageSize } from './ui/Pagination'
 
 const BRANDING_BUCKET = 'branding'
 
@@ -26,7 +28,11 @@ function InfoTab({ user, canWrite }: { user: SessionUser; canWrite: boolean }) {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
+  const [notice, setNotice] = useState<{ title: string; message?: string } | null>(null)
+  /** Saving asks first through the shared dialog, listing what will change. */
+  const [confirmOpen, setConfirmOpen] = useState(false)
+  /** Last successful save, shown as the green badge next to the button. */
+  const [savedAt, setSavedAt] = useState<Date | null>(null)
 
   useEffect(() => {
     configApi
@@ -44,9 +50,8 @@ function InfoTab({ user, canWrite }: { user: SessionUser; canWrite: boolean }) {
       .finally(() => setLoading(false))
   }, [])
 
-  const showNotice = (msg: string) => {
-    setNotice(msg)
-    window.setTimeout(() => setNotice(null), 4000)
+  const showNotice = (title: string, message?: string) => {
+    setNotice({ title, message })
   }
 
   const nameChanged = name.trim() !== (profile?.name ?? '')
@@ -54,12 +59,37 @@ function InfoTab({ user, canWrite }: { user: SessionUser; canWrite: boolean }) {
   const fmtDate = (iso: string) =>
     new Date(iso).toLocaleDateString('es', { day: 'numeric', month: 'short', year: 'numeric' })
 
-  async function save() {
+  /** Human list of the fields that differ from the loaded profile. */
+  const changes = useMemo(() => {
+    if (!profile) return [] as string[]
+    const out: string[] = []
+    if (nameChanged) out.push(`Nombre: ${profile.name} → ${name.trim()}`)
+    if ((profile.ruc ?? '') !== ruc.trim()) out.push(`RUC: ${profile.ruc ?? '—'} → ${ruc.trim() || '—'}`)
+    if ((profile.address ?? '') !== address.trim()) out.push('Dirección')
+    if ((profile.phone ?? '') !== phone.trim()) out.push('Teléfono')
+    if (profile.currency !== currency) out.push(`Moneda: ${profile.currency} → ${currency}`)
+    const loadedRate = profile.exchangeRateNioPerUsd != null ? String(profile.exchangeRateNioPerUsd) : ''
+    if (loadedRate !== rate.trim()) out.push(`Tasa de cambio: ${loadedRate || '—'} → ${rate.trim() || '—'}`)
+    return out
+  }, [profile, nameChanged, name, ruc, address, phone, currency, rate])
+
+  /** Validate, then ask with the exact list of changes (no silent submit). */
+  function requestSave() {
     const parsed = rate.trim() === '' ? null : Number(rate)
     if (parsed != null && !(parsed > 0)) {
       setError('La tasa de cambio debe ser un número mayor que cero.')
       return
     }
+    setError(null)
+    if (changes.length === 0) {
+      showNotice('Sin cambios que guardar.', 'Los datos de la agencia ya están al día.')
+      return
+    }
+    setConfirmOpen(true)
+  }
+
+  async function save() {
+    const parsed = rate.trim() === '' ? null : Number(rate)
     setSaving(true)
     setError(null)
     try {
@@ -71,15 +101,25 @@ function InfoTab({ user, canWrite }: { user: SessionUser; canWrite: boolean }) {
         exchangeRateNioPerUsd: parsed,
       }
       if (nameChanged) payload.name = name.trim()
-      const updated = await configApi.updateInfo(payload)
+      await configApi.updateInfo(payload)
+      // Refresh from the server: the card shows what was really persisted
+      // (e.g. server-side normalization), never just the local draft.
+      const updated = await configApi.info()
       setProfile(updated)
       setName(updated.name)
-      showNotice('Información guardada.')
+      setRuc(updated.ruc ?? '')
+      setAddress(updated.address ?? '')
+      setPhone(updated.phone ?? '')
+      setCurrency(updated.currency)
+      setRate(updated.exchangeRateNioPerUsd != null ? String(updated.exchangeRateNioPerUsd) : '')
+      setSavedAt(new Date())
+      showNotice('Información actualizada.', 'Los cambios ya se aplican a las facturas nuevas.')
     } catch (e) {
       const msg = e instanceof Error ? e.message : ''
       setError(/once per month/i.test(msg) ? 'El nombre de la agencia solo se puede cambiar una vez cada mes.' : msg || 'No se pudo guardar.')
     } finally {
       setSaving(false)
+      setConfirmOpen(false)
     }
   }
 
@@ -88,7 +128,7 @@ function InfoTab({ user, canWrite }: { user: SessionUser; canWrite: boolean }) {
   return (
     <div class="flex flex-col gap-4">
       {error && <p class="text-sm text-red-600">{error}</p>}
-      {notice && <p class="text-sm text-green-700">{notice}</p>}
+      <Toast open={notice !== null} title={notice?.title ?? ''} message={notice?.message} onClose={() => setNotice(null)} />
       <Card class="p-5">
         <div class="grid gap-6 lg:grid-cols-2">
           {/* Left: agency logo, then the display name below it */}
@@ -160,8 +200,16 @@ function InfoTab({ user, canWrite }: { user: SessionUser; canWrite: boolean }) {
               RUC, dirección y teléfono (opcionales) aparecen bajo el nombre de la agencia en cada factura. La moneda define el símbolo de los montos: $ para USD, C$ para NIO. La tasa de cambio se captura manualmente (fuente: Manual) y se usará para conversiones futuras.
             </p>
             {canWrite && (
-              <div class="flex justify-end">
-                <Button onClick={save} disabled={saving}>
+              <div class="flex flex-wrap items-center justify-end gap-2">
+                {savedAt && (
+                  <span
+                    class="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 ring-1 ring-inset ring-emerald-100"
+                  >
+                    <CheckCircle2 class="h-3.5 w-3.5" aria-hidden="true" />
+                    Guardado {savedAt.toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit' })}
+                  </span>
+                )}
+                <Button onClick={requestSave} disabled={saving}>
                   <Save class="h-4 w-4" aria-hidden="true" />
                   {saving ? 'Guardando…' : 'Guardar'}
                 </Button>
@@ -170,6 +218,29 @@ function InfoTab({ user, canWrite }: { user: SessionUser; canWrite: boolean }) {
           </div>
         </div>
       </Card>
+
+      <ConfirmDialog
+        open={confirmOpen}
+        onClose={() => (!saving ? setConfirmOpen(false) : undefined)}
+        onConfirm={() => void save()}
+        variant="warning"
+        title="¿Guardar los cambios de la información?"
+        confirmLabel="Guardar cambios"
+        loading={saving}
+        message={
+          <span class="block space-y-2">
+            <span class="block">Vas a actualizar los datos de la agencia con estos cambios:</span>
+            <ul class="list-disc space-y-0.5 pl-4 text-gray-700">
+              {changes.map((c) => (
+                <li key={c}>{c}</li>
+              ))}
+            </ul>
+            <span class="block text-xs text-gray-500">
+              Se reflejan en las facturas nuevas. El nombre de la agencia solo se puede cambiar una vez cada mes.
+            </span>
+          </span>
+        }
+      />
     </div>
   )
 }
@@ -205,6 +276,38 @@ function CatalogTable({
   const [form, setForm] = useState<{ id?: string; name: string; suggestedPrice: string } | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<CatalogItem | null>(null)
   const [busy, setBusy] = useState(false)
+  // Catalogs arrive complete (one small array), so sorting and paging are local:
+  // zero extra requests when the operator re-orders or flips a page.
+  const [sort, setSort] = useState<{ field: 'name' | 'active' | 'suggestedPrice'; ascending: boolean }>({ field: 'name', ascending: true })
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState<PageSize>(DEFAULT_PAGE_SIZE)
+
+  const sorted = useMemo(() => {
+    const dir = sort.ascending ? 1 : -1
+    return [...items].sort((a, b) => {
+      // «Estado» always reads active-first: ascending never buries the live rows.
+      if (sort.field === 'active') return Number(b.active) - Number(a.active) || a.name.localeCompare(b.name, 'es')
+      if (sort.field === 'suggestedPrice') {
+        // Empty prices sort last in both directions — they are "no value", not zero.
+        if (a.suggestedPrice == null && b.suggestedPrice == null) return a.name.localeCompare(b.name, 'es')
+        if (a.suggestedPrice == null) return 1
+        if (b.suggestedPrice == null) return -1
+        return (a.suggestedPrice - b.suggestedPrice) * dir || a.name.localeCompare(b.name, 'es')
+      }
+      return a.name.localeCompare(b.name, 'es') * dir
+    })
+  }, [items, sort])
+
+  const totalPages = Math.max(1, Math.ceil(sorted.length / pageSize))
+  const currentPage = Math.min(page, totalPages)
+  const visible = sorted.slice((currentPage - 1) * pageSize, currentPage * pageSize)
+
+  const applySort = (field: string, ascending: boolean) => {
+    setSort({ field: field as typeof sort.field, ascending })
+    setPage(1)
+  }
+  const sortState = (field: string): 'ascending' | 'descending' | 'none' =>
+    sort.field === field ? (sort.ascending ? 'ascending' : 'descending') : 'none'
 
   async function save() {
     if (!form) return
@@ -264,18 +367,31 @@ function CatalogTable({
         <table class="w-full text-sm">
           <thead>
             <tr class="border-b border-gray-100 text-left text-xs uppercase tracking-wide text-gray-400">
-              <th class="px-5 py-2">Nombre</th>
-              <th class="px-5 py-2">Estado</th>
+              <th class="px-5 py-2" aria-sort={sortState('name')}>
+                <SortableHeader label="Nombre" field="name" sortCol={sort.field} ascending={sort.ascending} onSort={applySort} />
+              </th>
+              {withSuggestedPrice && (
+                <th class="px-5 py-2 text-right" aria-sort={sortState('suggestedPrice')}>
+                  <SortableHeader label="Valor sugerido" field="suggestedPrice" sortCol={sort.field} ascending={sort.ascending} onSort={applySort} align="end" />
+                </th>
+              )}
+              <th class="px-5 py-2" aria-sort={sortState('active')}>
+                <SortableHeader label="Estado" field="active" sortCol={sort.field} ascending={sort.ascending} onSort={applySort} />
+              </th>
               <th class="px-5 py-2 text-right">Acciones</th>
             </tr>
           </thead>
           <tbody>
-            {items.map((it) => (
+            {visible.map((it) => (
               <tr key={it.id} class="border-b border-gray-50">
                 <td class={`px-5 py-2 ${it.active ? 'font-medium text-gray-800' : 'text-gray-400 line-through'}`}>
                   {it.name}
-                  {withSuggestedPrice && it.suggestedPrice != null && <span class="ml-2 text-xs text-gray-400">sugerido: {it.suggestedPrice.toFixed(2)}</span>}
                 </td>
+                {withSuggestedPrice && (
+                  <td class="px-5 py-2 text-right tabular-nums text-gray-600">
+                    {it.suggestedPrice != null ? it.suggestedPrice.toFixed(2) : <span class="text-gray-300">—</span>}
+                  </td>
+                )}
                 <td class="px-5 py-2">
                   <span class={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${it.active ? 'bg-green-50 text-green-700' : 'bg-gray-100 text-gray-500'}`}>
                     {it.active ? 'Activo' : 'Desactivado'}
@@ -298,9 +414,9 @@ function CatalogTable({
                 </td>
               </tr>
             ))}
-            {items.length === 0 && (
+            {visible.length === 0 && (
               <tr>
-                <td colspan={3} class="px-5 py-4 text-sm text-gray-400">
+                <td colspan={withSuggestedPrice ? 4 : 3} class="px-5 py-4 text-sm text-gray-400">
                   Sin elementos.
                 </td>
               </tr>
@@ -308,6 +424,14 @@ function CatalogTable({
           </tbody>
         </table>
       </div>
+      <Pagination
+        page={currentPage}
+        count={sorted.length}
+        pageSize={pageSize}
+        onPageChange={setPage}
+        onPageSizeChange={(size) => { setPageSize(size); setPage(1) }}
+        noun={sorted.length === 1 ? 'elemento' : 'elementos'}
+      />
 
       <Modal open={form !== null} onClose={() => setForm(null)} title={form?.id ? `Editar ${label}` : `Nuevo ${label}`} size="sm">
         {form && (
@@ -523,16 +647,16 @@ function BrandingTab({ user, canWrite }: { user: SessionUser; canWrite: boolean 
     setError(null)
     try {
       const blob = await downscaleLogo(file)
-      // The key must stay `logos/<slug>.webp`: InsForge dedups an existing key to
-      // `logos/<slug> (2).webp` (spaces/parens), which the Worker's object-key
-      // regex rejects. Delete the current object so the upload reuses the clean key.
-      // A missing object (404) is fine — the key may be stale — only real errors abort.
+      // The key must stay `logos/<slug>.webp` (the Worker validates the object-key
+      // shape and derives the public URL). `upsert` overwrites in place, so a
+      // re-upload never produces `logos/<slug> (2).webp`.
       const key = `logos/${slug}.webp`
-      await removeLogoObject(key)
-      const { data, error: uploadError } = await insforge.storage.from(BRANDING_BUCKET).upload(key, blob)
+      const { data, error: uploadError } = await supabase.storage
+        .from(BRANDING_BUCKET)
+        .upload(key, blob, { upsert: true, contentType: 'image/webp' })
       if (uploadError) throw uploadError
-      if (!data?.url) throw new Error('El logo se subió pero no devolvió URL.')
-      await configApi.updateBranding(slug, { logoKey: data.key })
+      if (!data?.path) throw new Error('El logo se subió pero no devolvió la ruta.')
+      await configApi.updateBranding(slug, { logoKey: data.path })
       window.dispatchEvent(new Event('branding-changed'))
       await load()
     } catch (e) {
@@ -557,10 +681,10 @@ function BrandingTab({ user, canWrite }: { user: SessionUser; canWrite: boolean 
     setUploading(null)
   }
 
-  /** Storage remove treats a missing object as success: a stale/cleaned key must never block upload or removal. */
+  /** Storage remove treats a missing object as success: a stale/cleaned key must never block removal. */
   async function removeLogoObject(key: string) {
-    const { error } = await insforge.storage.from(BRANDING_BUCKET).remove(key)
-    const notFound = error?.statusCode === 404 || error?.error === 'STORAGE_NOT_FOUND' || /Object not found/i.test(String(error?.message ?? ''))
+    const { error } = await supabase.storage.from(BRANDING_BUCKET).remove([key])
+    const notFound = /not found/i.test(String(error?.message ?? ''))
     if (error && !notFound) throw error
   }
 
@@ -604,7 +728,7 @@ function BrandingTab({ user, canWrite }: { user: SessionUser; canWrite: boolean 
                   {a.slug} {a.logoUrl ? '· logo personalizado' : '· sin logo personalizado'}
                 </div>
                 <div class="mt-1 text-[11px] text-gray-400">
-                  Formatos: PNG, JPG o WebP — se optimizan a WebP ≤512px. Solo formatos de imagen son elegibles para renderizar.
+                  Formatos: PNG, JPG o WebP. Se optimizan a WebP ≤512px; solo imágenes son elegibles para renderizar.
                 </div>
               </div>
 
@@ -656,13 +780,27 @@ const FREIGHT_LABELS: Record<FreightType, string> = { AIR: 'Aéreo', MAR: 'Marí
 const PRICE_MODEL_LABELS: Record<PriceModel, string> = {
   weight: 'Por peso (US$/lb)',
   volume: 'Por volumen (US$/ft³)',
-  fixed: 'Monto fijo por paquete',
+  fixed: 'Cuota fija (por carga)',
 }
 
-/** One editable card = the two AIR/MAR entries of the current published version. */
+/** Groups the rate list by billing kind; each group owns its default tariff. */
+const RATE_KINDS: PriceModel[] = ['weight', 'fixed', 'volume']
+const KIND_LABEL: Record<PriceModel, string> = {
+  weight: 'Por peso',
+  fixed: 'Cuota fija',
+  volume: 'Por volumen',
+}
+const KIND_HINT: Record<PriceModel, string> = {
+  weight: 'Se cobra por libra con la tarifa del cliente o la de la agencia.',
+  fixed: 'Monto fijo por carga, sin importar el peso. Aéreo y Marítimo tienen su propio precio.',
+  volume: 'Cobro por pie cúbico. Todavía en pruebas.',
+}
+
+/** One editable card = the two AIR/MAR entries of the current published version.
+ *  Neither kind has a per-entry name: the table name is the service name. */
 type CardDraft = {
-  air: { name: string; price: string; cost: string }
-  mar: { name: string; price: string; cost: string }
+  air: { price: string; cost: string }
+  mar: { price: string; cost: string }
 }
 
 function toCardDraft(card: RateCardInfo): CardDraft {
@@ -670,25 +808,37 @@ function toCardDraft(card: RateCardInfo): CardDraft {
   const a = entry('AIR')
   const m = entry('MAR')
   return {
-    air: { name: a?.name ?? 'Regular', price: a ? String(a.price) : '', cost: a ? String(a.cost) : '' },
-    mar: { name: m?.name ?? 'Regular', price: m ? String(m.price) : '', cost: m ? String(m.cost) : '' },
+    air: { price: a ? String(a.price) : '', cost: a ? String(a.cost) : '' },
+    mar: { price: m ? String(m.price) : '', cost: m ? String(m.cost) : '' },
   }
 }
 
-/** Both entries must be complete (name + price + cost) — a card is a single AIR/MAR pair. */
-function draftToEntries(d: CardDraft): RateCardEntryInput[] {
+/** Both entries must be complete — a card is a single AIR/MAR pair. The table
+ *  name is stamped on the entries so no per-entry "categoría" is stored. */
+function draftToEntries(d: CardDraft, tableName: string): RateCardEntryInput[] {
   const out: RateCardEntryInput[] = []
   for (const key of ['air', 'mar'] as const) {
     const f = d[key]
     if (f.price === '') continue
     out.push({
       serviceType: key === 'air' ? 'AIR' : 'MAR',
-      name: f.name.trim() || 'Regular',
+      name: tableName,
       price: Number(f.price) || 0,
       cost: f.cost === '' ? 0 : Number(f.cost) || 0,
     })
   }
   return out
+}
+
+type EditDraft = {
+  id: string
+  originalName: string
+  pricingKind: PriceModel
+  isDefault: boolean
+  makeDefault: boolean
+  name: string
+  air: { price: string; cost: string }
+  mar: { price: string; cost: string }
 }
 
 function RatesTab({ user, canWrite }: { user: SessionUser; canWrite: boolean }) {
@@ -700,12 +850,25 @@ function RatesTab({ user, canWrite }: { user: SessionUser; canWrite: boolean }) 
   const [createOpen, setCreateOpen] = useState(false)
   const [newName, setNewName] = useState('')
   const [newModel, setNewModel] = useState<PriceModel>('weight')
-  const [modelNotice, setModelNotice] = useState<string | null>(null)
-  /** cardId → draft; presence means that card is in edit mode. */
-  const [editing, setEditing] = useState<Record<string, CardDraft>>({})
-  const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null)
-  const [confirm, setConfirm] = useState<{ kind: 'delete' | 'save' | 'rename'; id: string; name: string } | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
+  const [newIsDefault, setNewIsDefault] = useState(false)
+  /** Prices typed at creation (a default must be priced; empty = draft card). */
+  const [newAirPrice, setNewAirPrice] = useState('')
+  const [newMarPrice, setNewMarPrice] = useState('')
+  const [newAirCost, setNewAirCost] = useState('')
+  const [newMarCost, setNewMarCost] = useState('')
+  /** Active billing-kind tab: one group of cards visible at a time. */
+  const [activeKind, setActiveKind] = useState<PriceModel>('weight')
+  /** Small informational modal (e.g. a zeroed tariff is not allowed). */
+  const [info, setInfo] = useState<{ title: string; message: string; tone?: 'danger' | 'warning' | 'info' } | null>(null)
+  /** Flexible pricing pilot: fixed cards + per-kind defaults only when enabled. */
+  const [flexible, setFlexible] = useState(false)
+  /** One editing surface per card: name + both prices + default + delete. */
+  const [edit, setEdit] = useState<EditDraft | null>(null)
+  const [confirm, setConfirm] = useState<{ kind: 'delete' | 'save'; id: string; name: string } | null>(null)
+  const [notice, setNotice] = useState<{ title: string; message?: string } | null>(null)
+  /** Local paging of the rate-card cards: one card (table) = one item. */
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState<PageSize>(DEFAULT_PAGE_SIZE)
   // The Worker resolves the organization from the session (never the payload).
   const agency = user.agency
 
@@ -713,9 +876,13 @@ function RatesTab({ user, canWrite }: { user: SessionUser; canWrite: boolean }) 
     setLoading(true)
     setError(null)
     try {
-      const [rates, info] = await Promise.all([configApi.listRateCards(), configApi.info().catch(() => null)])
+      const [rates, info, features] = await Promise.all([
+        configApi.listRateCards(),
+        configApi.info().catch(() => null),
+        configApi.features().catch(() => ({ flexiblePricing: false })),
+      ])
       setCards(rates.cards)
-      setEditing({})
+      setFlexible(features.flexiblePricing)
       if (info) setCurrency(info.currency)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'No se pudieron cargar las tarifas.')
@@ -727,78 +894,125 @@ function RatesTab({ user, canWrite }: { user: SessionUser; canWrite: boolean }) 
     void load()
   }, [agency, load])
 
+  // The fixed-fee tab only exists for agencies with the pilot flag on.
+  useEffect(() => {
+    if (activeKind === 'fixed' && !flexible) setActiveKind('weight')
+  }, [activeKind, flexible])
+
   const showError = (e: unknown) => setError(e instanceof Error ? e.message : 'Ocurrió un error inesperado.')
-  const showNotice = (msg: string) => {
-    setNotice(msg)
-    window.setTimeout(() => setNotice(null), 4000)
-  }
+  const showNotice = (title: string, message?: string) => setNotice({ title, message })
 
-  function startEdit(card: RateCardInfo) {
-    setEditing((prev) => ({ ...prev, [card.id]: toCardDraft(card) }))
-  }
+  // Only weight and fixed have UI today; volume stays announced but disabled.
+  const kinds = RATE_KINDS.filter((k) => k !== 'volume' && (k !== 'fixed' || flexible))
+  const kind = kinds.includes(activeKind) ? activeKind : kinds[0]
+  // A different billing kind or page size is a new result set: start at page 1.
+  useEffect(() => {
+    setPage(1)
+  }, [kind, pageSize])
+  const cardsOf = (k: PriceModel) => cards.filter((c) => (c.pricingKind ?? 'weight') === k)
+  // The default always leads its group: the owner sees it first without hunting.
+  const sortGroup = (list: RateCardInfo[]) =>
+    [...list].sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.name.localeCompare(b.name))
+  /** A tariff with any zero price would bill $0: never allowed as default. */
+  const cardHasPrices = (card: RateCardInfo) =>
+    card.currentVersion.entries.length > 0 && card.currentVersion.entries.every((e) => Number(e.price) > 0)
 
-  function cancelEdit(card: RateCardInfo) {
-    setEditing((prev) => {
-      const next = { ...prev }
-      delete next[card.id]
-      return next
+  function openEdit(card: RateCardInfo) {
+    const draft = toCardDraft(card)
+    setEdit({
+      id: card.id,
+      originalName: card.name,
+      pricingKind: card.pricingKind ?? 'weight',
+      isDefault: !!card.isDefault,
+      makeDefault: false,
+      name: card.name,
+      air: draft.air,
+      mar: draft.mar,
     })
   }
 
-  function updateField(cardId: string, key: 'air' | 'mar', field: 'name' | 'price' | 'cost', value: string) {
-    setEditing((prev) => {
-      const draft = prev[cardId] ?? toCardDraft(cards.find((c) => c.id === cardId)!)
-      const next = { ...prev, [cardId]: { ...draft, [key]: { ...draft[key], [field]: value } } }
-      return next
-    })
+  function updateField(key: 'air' | 'mar', field: 'price' | 'cost', value: string) {
+    setEdit((prev) => (prev ? { ...prev, [key]: { ...prev[key], [field]: value } } : prev))
   }
 
   async function createCard() {
-    if (!newName.trim() || newModel !== 'weight') return
+    if (!newName.trim() || newModel === 'volume' || (newModel === 'fixed' && !flexible)) return
+    const num = (v: string) => (v.trim() === '' ? 0 : Number(v) || 0)
+    const entryName = newName.trim()
+    const air = { name: entryName, price: num(newAirPrice), cost: num(newAirCost) }
+    const mar = { name: entryName, price: num(newMarPrice), cost: num(newMarCost) }
+    // Creating a table with a zero/empty price would bill $0 for its whole
+    // group, so the form never saves one. The reason is the same one shown
+    // inline next to the button.
+    if (air.price <= 0 || mar.price <= 0 || air.cost <= 0 || mar.cost <= 0) {
+      setInfo({
+        title: 'No se puede crear la tabla',
+        tone: 'warning',
+        message:
+          'El precio y el costo de Aéreo y Marítimo deben ser mayores a 0. Una tabla en cero o vacía no se guarda: se cobraría $0 y el cobro de los paquetes quedaría sin sustento.',
+      })
+      return
+    }
     setError(null)
     try {
       const created = await configApi.createRateCard({
         name: newName.trim(),
-        priceModel: 'weight',
+        priceModel: newModel,
+        isDefault: newIsDefault,
         entries: [
-          { serviceType: 'AIR', name: 'Regular', price: 0, cost: 0 },
-          { serviceType: 'MAR', name: 'Regular', price: 0, cost: 0 },
+          { serviceType: 'AIR', ...air },
+          { serviceType: 'MAR', ...mar },
         ],
       })
-      setCards((prev) => [...prev, created])
+      if (created.isDefault) {
+        // Making the new card default clears the previous one: re-read the list so
+        // both flags land at once and the new default shows on top of its group.
+        const fresh = await configApi.listRateCards().catch(() => null)
+        setCards(fresh ? fresh.cards : [...cards.map((c) => (c.pricingKind === created.pricingKind ? { ...c, isDefault: false } : c)), created])
+      } else {
+        setCards((prev) => [...prev, created])
+      }
+      setActiveKind(created.pricingKind)
       setCreateOpen(false)
       setNewName('')
-      setNewModel('weight')
-      setModelNotice(null)
-      setEditing((prev) => ({ ...prev, [created.id]: toCardDraft(created) }))
-      showNotice('Tabla creada. Completa Aéreo y Marítimo y guarda.')
+      setNewModel(kind)
+      setNewIsDefault(false)
+      setNewAirPrice('0')
+      setNewMarPrice('0')
+      setNewAirCost('0')
+      setNewMarCost('0')
+      const defaultNote = created.isDefault ? ' Ya es la tarifa por defecto de su tipo de cobro.' : ''
+      showNotice(`Tabla creada en ${KIND_LABEL[created.pricingKind] ?? 'su grupo'}`, `"${created.name}" ya está disponible.${defaultNote}`)
     } catch (e) {
       showError(e)
     }
   }
 
-  function requestRename(id: string, name: string) {
-    setRenaming({ id, name })
-  }
-
-  function doRename() {
-    if (!renaming?.name.trim()) return
-    setConfirm({ kind: 'rename', id: renaming.id, name: renaming.name.trim() })
+  /** Validate the draft, then ask for confirmation like the rest of the CRUD. */
+  function requestSave() {
+    if (!edit) return
+    const name = edit.name.trim()
+    if (!name) {
+      setInfo({ title: 'Falta el nombre', message: 'Poné un nombre para identificar la tabla dentro de su tipo de cobro.' })
+      return
+    }
+    // Zero never saves, default or not: a non-default table can still be
+    // assigned to a client and would bill $0 there.
+    const moneyOk = (v: string) => v.trim() !== '' && Number(v) > 0
+    if (!moneyOk(edit.air.price) || !moneyOk(edit.mar.price) || !moneyOk(edit.air.cost) || !moneyOk(edit.mar.cost)) {
+      setInfo({
+        title: 'Tarifa en cero',
+        tone: 'warning',
+        message:
+          'El precio y el costo de Aéreo y Marítimo deben ser mayores a 0. Una tabla en cero no se guarda: se cobraría $0 y el cobro de los paquetes quedaría sin sustento.',
+      })
+      return
+    }
+    setConfirm({ kind: 'save', id: edit.id, name })
   }
 
   function requestDelete(id: string, name: string) {
     setConfirm({ kind: 'delete', id, name })
-  }
-
-  function requestSave(id: string) {
-    const draft = editing[id]
-    if (!draft) return
-    const entries = draftToEntries(draft)
-    if (entries.length !== 2 || entries.some((e) => !e.name.trim())) {
-      setError('Completa nombre, precio y costo de Aéreo y Marítimo antes de guardar.')
-      return
-    }
-    setConfirm({ kind: 'save', id, name: cards.find((c) => c.id === id)?.name ?? '' })
   }
 
   async function runConfirm() {
@@ -807,29 +1021,30 @@ function RatesTab({ user, canWrite }: { user: SessionUser; canWrite: boolean }) 
     setError(null)
     try {
       if (c.kind === 'delete') {
+        setSaving(c.id)
         await configApi.deleteRateCard(c.id)
         setCards((prev) => prev.filter((x) => x.id !== c.id))
-        setEditing((prev) => {
-          const next = { ...prev }
-          delete next[c.id]
-          return next
-        })
-        showNotice('Tabla eliminada.')
-      } else if (c.kind === 'save') {
-        setSaving(c.id)
-        const updated = await configApi.replaceCardEntries(c.id, draftToEntries(editing[c.id]))
-        setCards((prev) => prev.map((x) => (x.id === c.id ? updated : x)))
-        setEditing((prev) => {
-          const next = { ...prev }
-          delete next[c.id]
-          return next
-        })
-        showNotice('Tarifas guardadas.')
+        if (edit?.id === c.id) setEdit(null)
+        showNotice('Tabla eliminada', `"${c.name}" ya no está disponible para nuevos paquetes.`)
       } else {
-        const updated = await configApi.renameRateCard(c.id, c.name)
-        setCards((prev) => prev.map((x) => (x.id === c.id ? updated : x)))
-        setRenaming(null)
-        showNotice('Tabla renombrada.')
+        if (!edit) return
+        setSaving(c.id)
+        const entries = draftToEntries(edit, edit.name.trim())
+        await configApi.replaceCardEntries(c.id, entries)
+        if (edit.name.trim() !== edit.originalName) {
+          await configApi.renameRateCard(c.id, edit.name.trim())
+        }
+        if (edit.makeDefault) {
+          await configApi.setRateCardDefault(c.id)
+        }
+        // One read keeps both the default flags and the fresh entries consistent.
+        const fresh = await configApi.listRateCards()
+        setCards(fresh.cards)
+        setEdit(null)
+        showNotice(
+          'Cambios guardados',
+          edit.makeDefault ? `"${c.name}" es ahora la tarifa por defecto de su tipo de cobro.` : `Las tarifas de "${c.name}" se actualizaron.`,
+        )
       }
     } catch (e) {
       showError(e)
@@ -839,23 +1054,59 @@ function RatesTab({ user, canWrite }: { user: SessionUser; canWrite: boolean }) 
     }
   }
 
+  // One tab per billing kind: only the active group is shown, and the tab itself
+  // carries that group's default so the owner sees it without opening anything.
+  const activeCards = sortGroup(cardsOf(kind))
+  const activeDefault = activeCards.find((c) => c.isDefault)
+  // Each rate table counts as one item for paging.
+  const totalPages = Math.max(1, Math.ceil(activeCards.length / pageSize))
+  const currentPage = Math.min(page, totalPages)
+  const visibleCards = activeCards.slice((currentPage - 1) * pageSize, currentPage * pageSize)
+  const entryPriceLabel = (isFixed: boolean) => (isFixed ? `Precio por carga (${currency})` : `Precio por libra (${currency})`)
+  const entryCostLabel = (isFixed: boolean) => (isFixed ? `Costo por carga (${currency})` : `Costo por libra (${currency})`)
+
+  // Money fields start at 0 so the empty state is explicit: the create button
+  // stays blocked until every one of them is a real, positive amount.
+  const moneyMissing = (v: string) => v.trim() === '' || !(Number(v) > 0)
+  const createBlockedReason = (() => {
+    if (!newName.trim()) return 'Poné un nombre para la tabla.'
+    if (newModel === 'volume') return 'El cobro por volumen todavía está en pruebas.'
+    if (newModel === 'fixed' && !flexible) return 'La cuota fija no está habilitada para esta agencia.'
+    if (moneyMissing(newAirPrice)) return 'El precio de Aéreo debe ser mayor a 0.'
+    if (moneyMissing(newMarPrice)) return 'El precio de Marítimo debe ser mayor a 0.'
+    if (moneyMissing(newAirCost)) return 'El costo de Aéreo debe ser mayor a 0.'
+    if (moneyMissing(newMarCost)) return 'El costo de Marítimo debe ser mayor a 0.'
+    return null
+  })()
+
   if (loading && cards.length === 0) return <Spinner label="Cargando tarifas…" />
 
   return (
-    <div class="flex flex-col gap-4">
+    <div class="flex flex-col gap-5">
       {error && <p class="text-sm text-red-600">{error}</p>}
-      {notice && <p class="text-sm text-green-700">{notice}</p>}
+      <Toast open={notice !== null} title={notice?.title ?? ''} message={notice?.message} onClose={() => setNotice(null)} />
 
       {canWrite && (
         <Card class="p-4">
-          <div class="flex items-center justify-between">
+          <div class="flex flex-wrap items-start justify-between gap-3">
             <div>
               <div class="text-sm font-semibold text-gray-800">Tablas de tarifas</div>
               <p class="text-xs text-gray-500">
-                Cada tabla es un plan con dos precios: Aéreo y Marítimo. Para otro par de precios, crea otra tabla.
+                Cada tabla es un plan con dos precios: Aéreo y Marítimo. Elegí el tipo de cobro para ver y editar sus
+                tarifas; cada tipo tiene su propia tarifa por defecto.
               </p>
             </div>
-            <Button onClick={() => setCreateOpen(true)}>
+            <Button
+              onClick={() => {
+                setNewModel(kind)
+                setNewIsDefault(false)
+                setNewAirPrice('0')
+                setNewMarPrice('0')
+                setNewAirCost('0')
+                setNewMarCost('0')
+                setCreateOpen(true)
+              }}
+            >
               <Plus class="h-4 w-4" aria-hidden="true" />
               Nueva tabla
             </Button>
@@ -863,104 +1114,127 @@ function RatesTab({ user, canWrite }: { user: SessionUser; canWrite: boolean }) 
         </Card>
       )}
 
-      {cards.map((card) => {
-        const isEditing = canWrite && editing[card.id] !== undefined
-        const draft = editing[card.id] ?? toCardDraft(card)
-        return (
-          <Card key={card.id}>
-            <div class="mb-3 flex items-center justify-between gap-2">
-              {renaming && renaming.id === card.id ? (
-                <div class="flex items-center gap-2">
-                  <input class={inputCls} value={renaming.name} onChange={(e) => setRenaming({ id: card.id, name: (e.target as HTMLInputElement).value })} />
-                  <Button onClick={doRename} disabled={!renaming.name.trim()}>
-                    Guardar
-                  </Button>
-                  <Button variant="ghost" onClick={() => setRenaming(null)}>
-                    <X class="h-4 w-4" aria-hidden="true" />
-                  </Button>
-                </div>
-              ) : (
-                <div class="flex items-center gap-2">
-                  <span class="text-sm font-semibold text-gray-800">{card.name}</span>
-                  <span class="rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-500">{PRICE_MODEL_LABELS[card.currentVersion.priceModel]}</span>
-                </div>
-              )}
-              <div class="flex items-center gap-2">
-                {canWrite && !renaming && (
-                  <>
-                    <IconButtonSmall label="Renombrar" onClick={() => requestRename(card.id, card.name)}>
-                      <Pencil class="h-4 w-4" />
-                    </IconButtonSmall>
-                    <IconButtonSmall label="Eliminar" onClick={() => requestDelete(card.id, card.name)} danger>
-                      <Trash2 class="h-4 w-4" />
-                    </IconButtonSmall>
-                  </>
-                )}
-              </div>
-            </div>
-            <div class="grid gap-4 lg:grid-cols-2">
-              {(['air', 'mar'] as const).map((key) => {
-                const entry = draft[key]
-                const label = key === 'air' ? 'Aéreo' : 'Marítimo'
-                return (
-                  <div key={key} class="rounded-lg border border-gray-100 p-3">
-                    <div class="mb-2 flex items-center justify-between">
-                      <span class="rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-500">{label}</span>
-                      {canWrite && !isEditing && (
-                        <Button variant="ghost" onClick={() => startEdit(card)}>
-                          <Pencil class="h-3.5 w-3.5" aria-hidden="true" />
-                          Editar
-                        </Button>
-                      )}
-                    </div>
-                    <div class="grid grid-cols-3 gap-3 text-sm">
-                      <div>
-                        <div class="text-xs text-gray-400">Nombre</div>
-                        {isEditing ? (
-                          <input class={`${inputCls} w-full min-w-0`} value={entry.name} onChange={(e) => updateField(card.id, key, 'name', (e.target as HTMLInputElement).value)} />
-                        ) : (
-                          <div class="py-1.5 font-medium text-gray-700">{entry.name}</div>
-                        )}
-                      </div>
-                      <div>
-                        <div class="text-xs text-gray-400">Precio ({currency})</div>
-                        {isEditing ? (
-                          <input type="number" min="0" step="0.01" class={`${inputCls} w-full min-w-0`} value={entry.price} onChange={(e) => updateField(card.id, key, 'price', (e.target as HTMLInputElement).value)} />
-                        ) : (
-                          <div class="py-1.5 text-gray-700">{fmtMoney(Number(entry.price), currency)}</div>
-                        )}
-                      </div>
-                      <div>
-                        <div class="text-xs text-gray-400">Costo ({currency})</div>
-                        {isEditing ? (
-                          <input type="number" min="0" step="0.01" class={`${inputCls} w-full min-w-0`} value={entry.cost} onChange={(e) => updateField(card.id, key, 'cost', (e.target as HTMLInputElement).value)} />
-                        ) : (
-                          <div class="py-1.5 text-gray-500">{fmtMoney(Number(entry.cost), currency)}</div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-            {isEditing && (
-              <div class="mt-2 flex items-center justify-end gap-2">
-                <Button variant="ghost" onClick={() => cancelEdit(card)}>
-                  Cancelar
-                </Button>
-                <Button onClick={() => requestSave(card.id)} disabled={saving === card.id}>
-                  <Save class="h-4 w-4" aria-hidden="true" />
-                  {saving === card.id ? 'Guardando…' : 'Guardar'}
-                </Button>
-              </div>
-            )}
+      {/* Billing-kind tabs: all three stay on one row on desktop. */}
+      <div class="grid gap-2 md:grid-cols-3" role="tablist" aria-label="Tipo de cobro">
+        {kinds.map((k) => {
+          const groupCards = cardsOf(k)
+          const def = groupCards.find((c) => c.isDefault)
+          const active = k === kind
+          return (
+            <button
+              key={k}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setActiveKind(k)}
+              class={`flex flex-col items-start gap-0.5 rounded-xl border px-4 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 ${
+                active
+                  ? 'border-primary bg-primary text-white shadow-sm'
+                  : 'border-gray-200 bg-white text-gray-700 hover:border-primary/40 hover:bg-primary/5'
+              }`}
+            >
+              <span class="flex w-full items-center justify-between gap-2">
+                <span class="text-sm font-semibold">{KIND_LABEL[k]}</span>
+                <span class={`rounded-full px-2 py-0.5 text-[11px] font-medium ${active ? 'bg-white/20 text-white' : 'bg-gray-100 text-gray-500'}`}>
+                  {groupCards.length} {groupCards.length === 1 ? 'tabla' : 'tablas'}
+                </span>
+              </span>
+              <span class={`text-[11px] ${active ? 'text-white/80' : 'text-gray-500'}`}>{KIND_HINT[k]}</span>
+              <span class={`text-[11px] font-medium ${active ? 'text-white' : def ? 'text-emerald-700' : 'text-amber-700'}`}>
+                {def ? `Por defecto: ${def.name}` : 'Sin tarifa por defecto'}
+              </span>
+            </button>
+          )
+        })}
+        <div class="flex flex-col items-start gap-0.5 rounded-xl border border-dashed border-gray-200 bg-gray-50 px-4 py-3 text-left opacity-70">
+          <span class="text-sm font-semibold text-gray-500">{KIND_LABEL.volume}</span>
+          <span class="text-[11px] text-gray-400">{KIND_HINT.volume}</span>
+        </div>
+      </div>
+
+      <section key={kind} class="flex flex-col gap-2" role="tabpanel" aria-label={KIND_LABEL[kind]}>
+        <div class="flex flex-wrap items-end justify-between gap-x-3 gap-y-1 px-1">
+          <div>
+            <h3 class="text-base font-semibold text-secondary">{KIND_LABEL[kind]}</h3>
+            <p class="text-xs text-gray-500">{KIND_HINT[kind]}</p>
+          </div>
+          <span class={`text-xs font-medium ${activeDefault ? 'text-emerald-700' : 'text-amber-700'}`}>
+            {activeDefault ? `Por defecto: ${activeDefault.name}` : 'Sin tarifa por defecto en este grupo'}
+          </span>
+        </div>
+
+        {activeCards.length === 0 && (
+          <Card>
+            <p class="p-4 text-sm text-gray-500">
+              No hay tablas de {KIND_LABEL[kind].toLowerCase()} todavía. Creá una con “Nueva tabla”.
+            </p>
           </Card>
-        )
-      })}
+        )}
+
+        <div class="grid gap-3 lg:grid-cols-2">
+          {visibleCards.map((card) => {
+            const isFixed = card.currentVersion.priceModel === 'fixed'
+            const entryOf = (s: 'AIR' | 'MAR') => card.currentVersion.entries.find((e) => e.serviceType === s)
+            return (
+              <Card key={card.id} class="flex flex-col">
+                <div class="flex items-start justify-between gap-2 border-b border-gray-100 px-4 py-3">
+                  <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <span class="truncate text-sm font-semibold text-gray-800">{card.name}</span>
+                    {card.isDefault && <span class="rounded bg-emerald-100 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">Por defecto</span>}
+                  </div>
+                  {canWrite && (
+                    <Button variant="ghost" onClick={() => openEdit(card)}>
+                      <Pencil class="h-4 w-4" aria-hidden="true" />
+                      Editar
+                    </Button>
+                  )}
+                </div>
+                <div class="grid flex-1 gap-3 p-4 sm:grid-cols-2">
+                  {(['air', 'mar'] as const).map((key) => {
+                    const service = key === 'air' ? 'AIR' : 'MAR'
+                    const entry = entryOf(service)
+                    const label = key === 'air' ? 'Aéreo' : 'Marítimo'
+                    return (
+                      <div key={key} class="rounded-lg border border-gray-100 p-3">
+                        <div class="mb-2 flex items-center gap-1.5">
+                          <span class="rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-500">{label}</span>
+                        </div>
+                        <div class="grid grid-cols-2 gap-2 text-sm">
+                          <div>
+                            <div class="text-xs text-gray-400">{entryPriceLabel(isFixed)}</div>
+                            <div class="py-1.5 font-medium text-gray-700">{fmtMoney(Number(entry?.price ?? 0), currency)}</div>
+                          </div>
+                          <div>
+                            <div class="text-xs text-gray-400">{entryCostLabel(isFixed)}</div>
+                            <div class="py-1.5 text-gray-500">{fmtMoney(Number(entry?.cost ?? 0), currency)}</div>
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </Card>
+            )
+          })}
+        </div>
+
+        {activeCards.length > 0 && (
+          <Card>
+            <Pagination
+              page={currentPage}
+              count={activeCards.length}
+              pageSize={pageSize}
+              onPageChange={setPage}
+              onPageSizeChange={setPageSize}
+              noun={activeCards.length === 1 ? 'tabla' : 'tablas'}
+            />
+          </Card>
+        )}
+      </section>
 
       {cards.length === 0 && (
         <Card>
-          <p class="text-sm text-gray-500">No hay tablas de tarifas para esta organización.</p>
+          <p class="p-4 text-sm text-gray-500">No hay tablas de tarifas para esta organización.</p>
         </Card>
       )}
 
@@ -970,51 +1244,173 @@ function RatesTab({ user, canWrite }: { user: SessionUser; canWrite: boolean }) 
             <Field label="Nombre">
               <input class={inputCls} value={newName} placeholder="Ej. Estándar" autoFocus onChange={(e) => setNewName((e.target as HTMLInputElement).value)} />
             </Field>
-            <Field label="Modelo de cobro">
-              <select
-                class={inputCls}
-                value={newModel}
-                onChange={(e) => {
-                  const m = (e.target as HTMLSelectElement).value as PriceModel
-                  setNewModel(m)
-                  setModelNotice(m === 'weight' ? null : 'En construcción — por ahora solo se soporta cobro por peso (US$/lb).')
-                }}
-              >
+            <Field label="Tipo de cobro">
+              <select class={inputCls} value={newModel} onChange={(e) => setNewModel((e.target as HTMLSelectElement).value as PriceModel)}>
                 <option value="weight">{PRICE_MODEL_LABELS.weight}</option>
-                <option value="volume">{PRICE_MODEL_LABELS.volume}</option>
-                <option value="fixed">{PRICE_MODEL_LABELS.fixed}</option>
+                {flexible && <option value="fixed">{PRICE_MODEL_LABELS.fixed}</option>}
+                <option value="volume" disabled>
+                  {PRICE_MODEL_LABELS.volume} (próximamente)
+                </option>
               </select>
             </Field>
-            {modelNotice && <p class="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-700">{modelNotice}</p>}
-            {newModel === 'weight' && (
-              <p class="text-xs text-gray-500">Se creará con Aéreo y Marítimo vacíos; completalos al editar y guarda.</p>
+            {newModel === 'fixed' && (
+              <p class="text-xs text-gray-500">
+                Servicio con monto fijo por carga: el cliente paga el precio y el costo interno lo definís vos. El peso no
+                participa en el cobro.
+              </p>
+            )}
+            <div class="grid grid-cols-2 gap-3">
+              {([
+                { key: 'air', label: 'Aéreo', price: newAirPrice, setPrice: setNewAirPrice, cost: newAirCost, setCost: setNewAirCost },
+                { key: 'mar', label: 'Marítimo', price: newMarPrice, setPrice: setNewMarPrice, cost: newMarCost, setCost: setNewMarCost },
+              ] as const).map((s) => (
+                <div key={s.key} class="rounded-lg border border-gray-100 p-3">
+                  <div class="mb-2 text-xs font-semibold text-gray-600">{s.label}</div>
+                  <Field label={newModel === 'fixed' ? `Precio por carga (${currency})` : `Precio por libra (${currency})`}>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      class={inputCls}
+                      value={s.price}
+                      placeholder="0.00"
+                      onInput={(e) => s.setPrice((e.target as HTMLInputElement).value)}
+                    />
+                  </Field>
+                  <div class="mt-2">
+                    <Field label={newModel === 'fixed' ? `Costo por carga (${currency})` : `Costo por libra (${currency})`}>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        class={inputCls}
+                        value={s.cost}
+                        placeholder="0.00"
+                        onInput={(e) => s.setCost((e.target as HTMLInputElement).value)}
+                      />
+                    </Field>
+                  </div>
+                </div>
+              ))}
+            </div>
+            {flexible && (
+              <label class="flex items-center gap-2 text-sm text-gray-700">
+                <input type="checkbox" checked={newIsDefault} onChange={(e) => setNewIsDefault((e.target as HTMLInputElement).checked)} />
+                Marcar como tarifa por defecto de este tipo de cobro
+              </label>
+            )}
+            {createBlockedReason ? (
+              <p class="rounded-lg bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800" role="status">
+                {createBlockedReason}
+              </p>
+            ) : (
+              <p class="text-xs text-gray-500">
+                {newIsDefault
+                  ? 'La tabla entra en uso de inmediato como tarifa por defecto.'
+                  : 'Una tabla nueva se guarda completa: los cuatro montos deben ser mayores a 0.'}
+              </p>
             )}
             <div class="mt-2 flex justify-end gap-2">
               <Button variant="ghost" onClick={() => setCreateOpen(false)}>
                 Cancelar
               </Button>
-              <Button onClick={createCard} disabled={!newName.trim() || newModel !== 'weight'}>
-                <Plus class="h-4 w-4" aria-hidden="true" />
-                Crear
-              </Button>
+              <Tooltip text={createBlockedReason ?? 'Crear la tabla de tarifas'} align="end">
+                <span>
+                  <Button onClick={createCard} disabled={createBlockedReason !== null}>
+                    <Plus class="h-4 w-4" aria-hidden="true" />
+                    Crear
+                  </Button>
+                </span>
+              </Tooltip>
             </div>
           </div>
         </Modal>
       )}
 
+      {/* Single editing surface: name, both prices/costs, default and delete. */}
+      {canWrite && (
+        <Modal open={edit !== null} onClose={() => setEdit(null)} title="Editar tabla de tarifas" size="md">
+          {edit && (
+            <div class="flex flex-col gap-4">
+              <Field label="Nombre de la tabla">
+                <input class={inputCls} value={edit.name} onChange={(e) => setEdit({ ...edit, name: (e.target as HTMLInputElement).value })} />
+              </Field>
+              <div class="grid grid-cols-2 gap-3">
+                {(['air', 'mar'] as const).map((key) => {
+                  const f = edit[key]
+                  const label = key === 'air' ? 'Aéreo' : 'Marítimo'
+                  const isFixed = edit.pricingKind === 'fixed'
+                  return (
+                    <div key={key} class="rounded-lg border border-gray-100 p-3">
+                      <div class="mb-2 text-xs font-semibold text-gray-600">{label}</div>
+                      <Field label={entryPriceLabel(isFixed)}>
+                        <input type="number" min="0" step="0.01" class={inputCls} value={f.price} placeholder="0.00" onInput={(e) => updateField(key, 'price', (e.target as HTMLInputElement).value)} />
+                      </Field>
+                      <div class="mt-2">
+                        <Field label={entryCostLabel(isFixed)}>
+                          <input type="number" min="0" step="0.01" class={inputCls} value={f.cost} placeholder="0.00" onInput={(e) => updateField(key, 'cost', (e.target as HTMLInputElement).value)} />
+                        </Field>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+              {flexible && !edit.isDefault && (
+                <label class="flex items-start gap-2 text-sm text-gray-700">
+                  <input class="mt-0.5" type="checkbox" checked={edit.makeDefault} onChange={(e) => setEdit({ ...edit, makeDefault: (e.target as HTMLInputElement).checked })} />
+                  <span>
+                    Usar como tarifa por defecto de este tipo de cobro
+                    <span class="block text-xs text-gray-500">Necesita precio de Aéreo y Marítimo mayor a 0.</span>
+                  </span>
+                </label>
+              )}
+              {edit.isDefault && (
+                <p class="rounded-lg bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+                  Esta es la tarifa por defecto de su tipo de cobro. Sus precios no pueden quedar en cero.
+                </p>
+              )}
+              <div class="mt-1 flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 pt-3">
+                <Button variant="ghost" class="text-red-600" onClick={() => requestDelete(edit.id, edit.name.trim() || edit.originalName)}>
+                  <Trash2 class="h-4 w-4" aria-hidden="true" />
+                  Eliminar tabla
+                </Button>
+                <div class="flex gap-2">
+                  <Button variant="ghost" onClick={() => setEdit(null)}>
+                    Cancelar
+                  </Button>
+                  <Button onClick={requestSave} disabled={saving === edit.id}>
+                    <Save class="h-4 w-4" aria-hidden="true" />
+                    Guardar cambios
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
+        </Modal>
+      )}
+
+      <AlertDialog
+        open={info !== null}
+        onClose={() => setInfo(null)}
+        title={info?.title ?? ''}
+        tone={info?.tone ?? 'warning'}
+        label="Entendido"
+      >
+        {info?.message}
+      </AlertDialog>
+
       <ConfirmDialog
         open={confirm !== null}
         onClose={() => setConfirm(null)}
         onConfirm={runConfirm}
-        title={confirm?.kind === 'delete' ? 'Eliminar tabla' : confirm?.kind === 'save' ? 'Guardar tarifas' : 'Renombrar tabla'}
+        variant={confirm?.kind === 'delete' ? 'danger' : 'warning'}
+        title={confirm?.kind === 'delete' ? 'Eliminar tabla' : 'Guardar cambios en la tarifa'}
         message={
           confirm?.kind === 'delete'
-            ? `¿Eliminar "${confirm.name}"? Esta acción se registra en el historial de auditoría.`
-            : confirm?.kind === 'save'
-              ? `¿Guardar los cambios en "${confirm.name}"? Esta acción se registra en el historial de auditoría.`
-              : `¿Renombrar la tabla a "${confirm?.name}"? Esta acción se registra en el historial de auditoría.`
+            ? `¿Eliminar "${confirm.name}"? Los paquetes que ya la usaron conservan su cobro; esta acción se registra en el historial de auditoría.`
+            : `¿Aplicar los cambios de "${confirm?.name}"? Las próximas facturas de su tipo de cobro usarán los precios guardados. Esta acción se registra en el historial de auditoría.`
         }
-        confirmLabel={confirm?.kind === 'delete' ? 'Eliminar' : 'Confirmar'}
+        confirmLabel={confirm?.kind === 'delete' ? 'Eliminar' : 'Guardar cambios'}
         loading={saving === confirm?.id}
       />
     </div>
