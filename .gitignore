@@ -30,6 +30,10 @@ skills-lock.json
 graphify-out/*
 !graphify-out/graph.json
 !graphify-out/GRAPH_REPORT.md
+.playwright-mcp/
+
+# wrangler local dev state/tmp (pages dev)
+.wrangler/
 
 # Playwright output and local auth state
 playwright-report/
