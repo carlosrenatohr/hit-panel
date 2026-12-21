@@ -67,6 +67,11 @@ export interface InvoiceView extends InvoiceListRow {
     profit: number
     priceTier: PriceTier | null
     priceOffCatalog: boolean
+    /** Card that priced this line (frozen snapshot) — keeps the original tariff
+     *  selected when editing, so a save never re-prices it by accident. */
+    rateCardId?: string | null
+    /** 'package_snapshot' = fixed-priced line (stored charge at creation). */
+    pricingSource?: string | null
     packageId: string | null
     packageGuia: string | null
     packageTracking: string | null
@@ -139,9 +144,14 @@ export interface InvoiceFilters {
   to?: string
   page?: number
   pageSize?: number
+  /** Whitelisted column key; the worker maps it to a real DB column. */
+  sort?: 'invoice_number' | 'client' | 'date' | 'status' | 'total'
+  ascending?: boolean
 }
 export interface CreateInvoiceInput {
   clientName: string
+  /** Assigned billing client — the server prices with its default rate. */
+  clientId?: string | null
   issueDate?: string
   address?: string | null
   specialPrice?: boolean
@@ -160,6 +170,14 @@ export interface UnbilledPackage {
   serviceType: string | null
   freightType: FreightType | null
   weightLb: number | null
+  pricingKind?: string | null
+  customerCharge?: number | null
+  customerUnit?: string | null
+  /** Weight services: the card snapshotted at creation (null on legacy rows). */
+  rateCardId?: string | null
+  /** Fixed services: provider cost + utilidad (finance roles only). */
+  providerCost?: number | null
+  grossProfit?: number | null
   eligible: boolean
   reason: string | null
 }
@@ -178,6 +196,11 @@ export interface BulkPreviewLine {
   total: number
   freightCost: number
   profit: number
+  /** Card that priced the line (weight); null for fixed snapshot lines. */
+  cardName?: string | null
+  /** 'fixed' = priced from the package's stored snapshot (quantity is 1 guía). */
+  pricingKind?: 'fixed' | 'weight' | null
+  unit?: string
 }
 export interface BulkPreviewOutput {
   clientName: string
@@ -214,8 +237,34 @@ function qs(params: Record<string, unknown>): string {
 export const billingApi = {
   health: () => workerApi<{ module: string; user: { role: string; name: string | null } }>(`${API_BASE}/api/billing/health`),
   catalog: () => workerApi<CatalogEntry[]>(`${API_BASE}/api/billing/catalog`),
+  /** Flexible pricing: charge preview for the create-package form (weight and fixed). */
+  pricingPreview: (input: { serviceType: string; pricingKind?: 'weight' | 'fixed'; clientId?: string | null; rateCardId?: string | null; weightLb?: number | null }) =>
+    workerApi<{
+      cardName: string
+      pricingKind: 'fixed' | 'weight'
+      customerCharge: number
+      customerUnit: string
+      currency: 'USD' | 'NIO'
+      quantity: number
+      /** Weight pricing: price per lb (fixed cards carry the flat charge instead). */
+      customerRate?: number
+      providerCost?: number
+      grossProfit?: number
+    }>(`${API_BASE}/api/billing/pricing-preview${qs({
+      serviceType: input.serviceType,
+      pricingKind: input.pricingKind ?? undefined,
+      clientId: input.clientId ?? undefined,
+      rateCardId: input.rateCardId ?? undefined,
+      weightLb: input.weightLb ?? undefined,
+    })}`),
   quote: (freightType: FreightType, tier: PriceTier, lbs: number) =>
     workerApi<Quote>(`${API_BASE}/api/billing/quote${qs({ freightType, tier, lbs })}`),
+  /** Stamp the weight tariff the package was created with (server resolves it). */
+  stampWeightSnapshot: (packageId: string) =>
+    workerApi<{ rateCardId: string; cardName: string | null; unitPrice: number; total: number; cost: number; currency: string } | null>(
+      `${API_BASE}/api/billing/packages/${encodeURIComponent(packageId)}/weight-snapshot`,
+      { method: 'POST' },
+    ),
   listInvoices: (f: InvoiceFilters) => workerApi<{ rows: InvoiceListRow[]; count: number }>(`${API_BASE}/api/billing/invoices${qs({ ...f })}`),
   getInvoice: (id: string) => workerApi<InvoiceView>(`${API_BASE}/api/billing/invoices/${id}`),
   createInvoice: (input: CreateInvoiceInput) => workerApi<InvoiceView>(`${API_BASE}/api/billing/invoices`, { method: 'POST', body: input }),
@@ -245,6 +294,11 @@ export const billingApi = {
   exceptions: () => workerApi<Exceptions>(`${API_BASE}/api/billing/exceptions`),
   /** -- Org-scoped package IDs with at least one invoice link (for the reports billing filter). -- */
   linkedPackageIds: () => workerApi<{ ids: string[] }>(`${API_BASE}/api/billing/linked-packages`),
+  /** -- Active invoice + status per package (paid icon in the package list). The SDK's PostgREST embed on `invoices` is RLS default-deny, so it always came back null. -- */
+  invoiceLinks: (ids: string[]) =>
+    workerApi<{ links: Array<{ packageId: string; invoiceId: string; status: string }> }>(
+      `${API_BASE}/api/billing/invoice-links${qs({ ids: ids.join(',') })}`,
+    ),
   shareInvoice: (id: string) => workerApi<{ token: string; url: string }>(`${API_BASE}/api/billing/invoices/${id}/share`, { method: 'POST' }),
   invoiceEvents: (id: string) =>
     workerApi<{ events: Array<{ action: string; detail: string | null; actor: string | null; createdAt: string }> }>(`${API_BASE}/api/billing/invoices/${id}/events`),

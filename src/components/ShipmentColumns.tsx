@@ -4,15 +4,19 @@ import {
   cleanName,
   daysAgo,
   fmtDate,
+  fmtMoney,
   foldAccents,
   isHazmat,
   officeFlag,
   providerLabel,
-  SERVICE_EMOJI,
+  STATUS_DOT,
+  STATUS_ICON_TONE,
+  STATUS_LABEL,
 } from '../lib/format'
+import { STATUS_ICON } from './shipments/LifecycleOverview'
 import type { Pkg, ShipmentStatus, Tag } from '../lib/types'
-import { Button, DaysBadge, HazmatBadge, IconButton, inputCls, StaleBadge, StatusDot } from './ui'
-import { GripVertical, Lock, Search, SlidersHorizontal, X } from 'lucide-preact'
+import { Button, DaysBadge, HazmatBadge, IconButton, inputCls, StaleBadge, Tooltip } from './ui'
+import { GripVertical, Lock, Package, Plane, Receipt, Search, Ship, SlidersHorizontal, Weight, X } from 'lucide-preact'
 
 // Guía is always the first column (it's how a row opens) — everything below is user-configurable.
 export interface ColCtx {
@@ -25,14 +29,94 @@ export interface ColCtx {
 export interface ColumnDef {
   key: string
   label: string
+  /** Columna de `packages` por la que ordena el header. Sin field → no ordenable. */
+  sortField?: string
   /** `ctx` es opcional para que las previews del picker rendericen sin etiquetas. */
   render: (p: Pkg, ctx?: ColCtx) => JSX.Element | string
+}
+
+const PRICING_KIND_META = {
+  weight: { Icon: Weight, label: 'Tarifa por peso', tone: 'text-sky-600' },
+  fixed: { Icon: Receipt, label: 'Cuota fija por carga', tone: 'text-orange-500' },
+  volume: { Icon: Package, label: 'Tarifa por volumen', tone: 'text-emerald-600' },
+} as const
+
+/** Billing kind at a glance: a colored icon + a one-line tooltip. The detail
+ *  view carries the card name and the money. */
+export function PricingKindIcon({ kind }: { kind: 'weight' | 'fixed' | 'volume' | null | undefined }) {
+  const meta = PRICING_KIND_META[kind ?? 'weight'] ?? PRICING_KIND_META.weight
+  const Icon = meta.Icon
+  return (
+    <Tooltip text={meta.label}>
+      <span class={`inline-flex items-center ${meta.tone}`} aria-label={meta.label} role="img">
+        <Icon class="h-4 w-4" aria-hidden="true" />
+      </span>
+    </Tooltip>
+  )
+}
+
+const SERVICE_META = {
+  aereo: { Icon: Plane, label: 'Aéreo' },
+  maritimo: { Icon: Ship, label: 'Marítimo' },
+} as const
+
+/** Service type as a Lucide icon in ONE neutral tone: it must not compete with
+ *  the colored tariff icons next to it. */
+export function ServiceIcon({ service }: { service: string | null | undefined }) {
+  if (!service) return <span class="text-gray-300">—</span>
+  const meta = SERVICE_META[service as keyof typeof SERVICE_META]
+  if (!meta) return <span class="text-gray-300">—</span>
+  const Icon = meta.Icon
+  return (
+    <Tooltip text={meta.label}>
+      <span class="inline-flex items-center text-slate-500" aria-label={meta.label} role="img">
+        <Icon class="h-4 w-4" aria-hidden="true" />
+      </span>
+    </Tooltip>
+  )
+}
+
+type InvoiceLink = NonNullable<Pkg['invoice_packages']>[number]
+
+/** PostgREST can hand a to-one embed as an object or a one-item array. */
+function linkStatus(link: InvoiceLink | null | undefined): string | null {
+  const inv = link?.invoices
+  if (!inv) return null
+  const row = Array.isArray(inv) ? inv[0] : inv
+  return row?.status ?? null
+}
+
+/** The link worth showing: an active PAID one wins over any other active link. */
+export function activeInvoiceLink(pkg: Pkg): InvoiceLink | null {
+  const links = (pkg.invoice_packages ?? []).filter((l) => l.active)
+  return links.find((l) => linkStatus(l) === 'PAID') ?? links[0] ?? null
+}
+
+export function isPaidInvoiceLink(link: InvoiceLink | null | undefined): boolean {
+  return linkStatus(link) === 'PAID'
+}
+
+/** Status at a glance: colored dot (already used everywhere) + the same icon the
+ *  lifecycle filters use, with the full label in a tooltip. */
+function StatusIcon({ s }: { s?: ShipmentStatus | null }) {
+  const key = (s ?? 'desconocido') as ShipmentStatus
+  const Icon = STATUS_ICON[key] ?? STATUS_ICON.desconocido
+  const label = STATUS_LABEL[key] ?? key
+  return (
+    <Tooltip text={label}>
+      <span class="inline-flex items-center gap-1.5" role="img" aria-label={label}>
+        <span class={`h-2 w-2 shrink-0 rounded-full ${STATUS_DOT[key] ?? STATUS_DOT.desconocido}`} aria-hidden="true" />
+        <Icon class={`h-4 w-4 ${STATUS_ICON_TONE[key] ?? STATUS_ICON_TONE.desconocido}`} aria-hidden="true" />
+      </span>
+    </Tooltip>
+  )
 }
 
 export const COLUMN_DEFS: ColumnDef[] = [
   {
     key: 'nombre',
     label: 'Nombre',
+    sortField: 'referencia_name',
     render: (p) => (
       <div class="flex items-center gap-1.5">
         <span class="text-gray-700">{cleanName(p.referencia_name)}</span>
@@ -44,24 +128,36 @@ export const COLUMN_DEFS: ColumnDef[] = [
   {
     key: 'tracking',
     label: 'Tracking',
+    sortField: 'tracking_number',
     render: (p) => <div class="max-w-[160px] truncate font-mono text-xs text-gray-500">{p.tracking_number ?? '—'}</div>,
   },
   { key: 'provider', label: 'Proveedor', render: (p) => <span class="text-gray-600">{providerLabel(p.providers?.code)}</span> },
   // Sin el lápiz de "estado manual": la columna se queda limpia y el detalle explica
-  // el estado con "Estado fijado manualmente".
-  { key: 'status', label: 'Estado', render: (p) => <StatusDot s={p.effective_status as ShipmentStatus} /> },
+  // el estado con "Estado fijado manualmente". Punto + icono (mismo par que los filtros):
+  // el nombre completo solo vive en el tooltip para no repetir texto en cada fila.
+  { key: 'status', label: 'Estado', sortField: 'status_rank', render: (p) => <StatusIcon s={p.effective_status as ShipmentStatus} /> },
   {
     key: 'service',
     label: 'Servicio',
+    sortField: 'service_type',
     render: (p) => (
-      <span title={p.effective_service_type ?? p.service_type ?? undefined}>
-        {p.effective_service_type ? SERVICE_EMOJI[p.effective_service_type] : '—'} {officeFlag(p.origin_office)}
+      <span class="inline-flex items-center gap-1.5" title={p.effective_service_type ?? p.service_type ?? undefined}>
+        <ServiceIcon service={p.effective_service_type} />
+        {officeFlag(p.origin_office)}
       </span>
     ),
   },
   {
+    key: 'tarifa',
+    label: 'Tipo de tarifa',
+    sortField: 'pricing_kind',
+    // Icon-only: the card name added nothing the detail does not already show.
+    render: (p) => <PricingKindIcon kind={p.pricing_kind ?? 'weight'} />,
+  },
+  {
     key: 'carga',
     label: 'Carga',
+    sortField: 'effective_weight_lb',
     render: (p) => {
       // Peso principal = effective_weight_lb (coalesce weight_override_lb, weight_lb):
       // un peso fijado a mano por el staff se ve al toque, sin esperar al próximo scrape.
@@ -72,6 +168,19 @@ export const COLUMN_DEFS: ColumnDef[] = [
     },
   },
   {
+    // Dinero ya resuelto al crear (snapshot) — sirve para ordenar de mayor a menor.
+    // «Monto» y no «Cargo»: «Carga» ya nombra el peso/piezas de la fila.
+    key: 'cargo',
+    label: 'Monto',
+    sortField: 'customer_charge',
+    render: (p) =>
+      p.customer_charge == null ? (
+        <span class="text-gray-300">—</span>
+      ) : (
+        <span class="text-gray-700">{fmtMoney(p.customer_charge, (p.pricing_currency as 'USD' | 'NIO' | null) ?? 'USD')}</span>
+      ),
+  },
+  {
     key: 'ruta',
     label: 'Ruta',
     render: (p) => <span class="text-gray-600">{(p.origin_office ?? '—') + ' → ' + (p.dest_office ?? '—')}</span>,
@@ -79,6 +188,7 @@ export const COLUMN_DEFS: ColumnDef[] = [
   {
     key: 'recibido',
     label: 'Recibido Miami',
+    sortField: 'received_at',
     render: (p) => {
       // Days in the pipeline since Miami reception — shown until the package is delivered.
       const days = daysAgo(p.received_at)
@@ -94,6 +204,7 @@ export const COLUMN_DEFS: ColumnDef[] = [
   {
     key: 'ultEvento',
     label: 'Últ. evento',
+    sortField: 'last_event_at',
     render: (p) => {
       const stale = daysAgo(p.last_event_at)
       const showStale = stale !== null && stale > 10 && p.effective_status !== 'entregado'

@@ -46,7 +46,7 @@ export interface Pkg {
   declared_value: number | null
   photo_ref: string | null
   /** To-many embed: when present, the package has at least one linked invoice. */
-  invoice_packages?: { invoice_id: string; active: boolean }[] | null
+  invoice_packages?: { invoice_id: string; active: boolean; invoices?: { status: string } | { status: string }[] | null }[] | null
   /** Billing client ID (nullable: unassigned). */
   client_id: string | null
   /** Embedded client name (from billing_clients join). */
@@ -60,6 +60,19 @@ export interface Pkg {
   rate_override_id: string | null
   rate_override_by: string | null
   rate_override_at: string | null
+  /** Billing tariff kind frozen at creation ('fixed' = flat per guía; 'weight' = per lb). */
+  pricing_kind?: 'weight' | 'fixed' | 'volume' | null
+  /** Rate card that priced the package (fixed snapshot or resolved weight card). */
+  rate_card_id?: string | null
+  /** Fixed packages: the charge snapshotted at creation. */
+  customer_charge?: number | null
+  customer_unit?: string | null
+  /** Currency of the snapshot charge ('USD' | 'NIO'). */
+  pricing_currency?: 'USD' | 'NIO' | null
+  /** Unit price of the resolved tariff (weight: per lb; fixed: per carga). */
+  customer_rate?: number | null
+  /** Internal cost snapshotted with the charge (fixed services, finance roles). */
+  provider_cost?: number | null
   provider_id: string
   providers?: Provider
 }

@@ -34,3 +34,8 @@ graphify-out/*
 
 # wrangler local dev state/tmp (pages dev)
 .wrangler/
+
+# Playwright output and local auth state
+playwright-report/
+test-results/
+tests/e2e/.auth/

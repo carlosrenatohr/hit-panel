@@ -1,4 +1,4 @@
-import { CalendarDays, ChevronLeft, ChevronRight, Download, FileText, Package, Plus, RefreshCw, Search, SquareCheck, Square, X } from 'lucide-preact'
+import { CalendarDays, ChevronRight, Download, FileText, Package, Plus, RefreshCw, Search, SquareCheck, Square, X } from 'lucide-preact'
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks'
 import MonthCalendar, { type CalendarEvent } from './MonthCalendar'
 import InvoiceDetail from './billing/InvoiceDetail'
@@ -14,26 +14,30 @@ import {
   STATUS_ORDER,
   toCSV,
 } from '../lib/format'
-import { createPackage, exportPackages, getProviders, getTagsForPackages, listPackages } from '../lib/insforge'
+import { createPackage, exportPackages, getProviders, getTagsForPackages, listPackages, pricingKindAvailability } from '../lib/insforge'
 import type { AgencyProvider, ListFilters } from '../lib/insforge'
 import { bumpData, useCounterVersion, useDataVersion, useFetchGate } from '../lib/dataVersion'
 import type { Pkg, ShipmentStatus, SessionUser, Tag } from '../lib/types'
 import ClientSearch from './ui/ClientSearch'
 import { customerApi } from '../lib/customer'
 import { DateRangePicker } from './DateRangePicker'
+import { fmtMoney } from '../lib/format'
 import LifecycleOverview, { PickupQuickAction, StatusSelector, TransportTabs, type ServiceFilter } from './shipments/LifecycleOverview'
 import FilterSheet from './shipments/FilterSheet'
-import { COLUMN_DEFS, ColumnPicker, useColumnPrefs } from './ShipmentColumns'
-import { Button, Card, DaysBadge, Field, HazmatBadge, IconButton, inputCls, Spinner, StaleBadge, StatusPill } from './ui'
+import { activeInvoiceLink, COLUMN_DEFS, ColumnPicker, isPaidInvoiceLink, PricingKindIcon, ServiceIcon, useColumnPrefs } from './ShipmentColumns'
+import { SortableHeader } from './ui/SortableHeader'
+import { DEFAULT_PAGE_SIZE, Pagination, type PageSize } from './ui/Pagination'
+import ChargeSummary from './billing/ChargeSummary'
+import { AlertDialog, Button, Card, ConfirmDialog, DaysBadge, Field, HazmatBadge, IconButton, inputCls, Modal, Spinner, StaleBadge, StatusPill, Tooltip } from './ui'
 import { billingApi, type BulkPreviewOutput } from '../lib/billing'
-
-const PAGE_SIZE = 25
 
 // Local calendar date (yyyy-mm-dd) — keeps the default reception date on its day.
 const ymd = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 
 // Translate common worker error messages to user-friendly Spanish.
 function translateBulkError(msg: string): string {
+  if (/mezclar paquetes/i.test(msg))
+    return 'No se pueden mezclar paquetes por peso con paquetes de cuota fija en la misma factura. Generá una factura por tipo de servicio.'
   if (/already invoiced/i.test(msg)) return 'Uno o más paquetes ya tienen una factura activa. Si la factura fue anulada, espera unos segundos e intenta de nuevo.'
   if (/different clients/i.test(msg)) return 'Los paquetes seleccionados pertenecen a diferentes clientes. Selecciona paquetes de un solo cliente.'
   if (/not invoiceable/i.test(msg)) return 'Uno o más paquetes no están en estado facturable. Solo se pueden facturar paquetes en destino o entregados.'
@@ -44,39 +48,6 @@ function translateBulkError(msg: string): string {
   if (/an unexpected error/i.test(msg)) return 'Ocurrió un error inesperado. Intenta de nuevo.'
   return msg || 'Ocurrió un error. Intenta de nuevo.'
 }
-// `dir` is the direction applied when the option is picked. The default (status_rank asc) puts
-// packages ready for pickup in Nicaragua at the top; insforge.ts adds oldest-reception-first as a
-// tiebreaker. The rest default to descending (newest/highest first), which reads naturally.
-const SORTS: { col: string; label: string; dir: 'asc' | 'desc' }[] = [
-  { col: 'status_rank', label: 'Listos para retiro', dir: 'asc' },
-  { col: 'received_at', label: 'Recibido', dir: 'desc' },
-  { col: 'last_event_at', label: 'Último evento', dir: 'desc' },
-  { col: 'scraped_at', label: 'Actualizado', dir: 'desc' },
-  { col: 'almacen_id', label: 'Guía', dir: 'desc' },
-  { col: 'referencia_name', label: 'Nombre', dir: 'desc' },
-  { col: 'tracking_number', label: 'Tracking', dir: 'desc' },
-  { col: 'effective_status', label: 'Estado', dir: 'desc' },
-  { col: 'service_type', label: 'Servicio', dir: 'desc' },
-  { col: 'effective_weight_lb', label: 'Peso', dir: 'desc' },
-  { col: 'pieces', label: 'Piezas', dir: 'desc' },
-]
-
-// Condensed page list with ellipses — always shows first, last, and a window around the current
-// page. Keeps the pager a fixed width no matter how many thousands of packages accumulate.
-function pageWindow(current: number, total: number): (number | '…')[] {
-  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1)
-  const keep = new Set([1, total, current, current - 1, current + 1])
-  const sorted = [...keep].filter((p) => p >= 1 && p <= total).sort((a, b) => a - b)
-  const out: (number | '…')[] = []
-  let prev = 0
-  for (const p of sorted) {
-    if (p - prev > 1) out.push('…')
-    out.push(p)
-    prev = p
-  }
-  return out
-}
-
 export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, statusSeed }: { user: SessionUser; onOpen: (guia: string) => void; clientSeed?: string | null; unassignedSeed?: boolean; statusSeed?: string | null }) {
   const colPrefs = useColumnPrefs()
   const visibleCols = colPrefs.columns
@@ -105,6 +76,7 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
     }
   })
   const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState<PageSize>(DEFAULT_PAGE_SIZE)
   // Re-invalidates list + cards on demand (refresh button, post-mutation reload)
   // without changing the filters. `dataRev` propagates mutations from any view.
   const [rev, setRev] = useState(0)
@@ -122,7 +94,7 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
   // Keys del gate: cambian con filtros/página/org o con `rev` (recarga manual).
   // Un refetch del bus con la misma key es silencioso — la tabla no se va a un
   // spinner (eso era el parpadeo al volver a la pestaña).
-  const listKey = JSON.stringify([filters, page, selectedOrg, rev])
+  const listKey = JSON.stringify([filters, page, pageSize, selectedOrg, rev])
   const { loading, begin: beginList, done: doneList } = useFetchGate(listKey)
   // Per-status totals for the lifecycle cards (see the summary effect below).
   const [summary, setSummary] = useState<Partial<Record<ShipmentStatus, number>>>({})
@@ -135,6 +107,7 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
     filters.to,
     filters.tag?.label,
     filters.tag?.value ?? null,
+    filters.pricingKind,
     rev,
   ])
   const { loading: summaryLoading, begin: beginSummary, done: doneSummary } = useFetchGate(summaryKey)
@@ -162,7 +135,130 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
     client: null as { id: string; name: string } | null,
     // The state the package is born with (manual override; scraped flow has none).
     status: 'en_almacen' as ShipmentStatus,
+    // Flexible pricing: billing type first (weight vs fixed fee). Fixed fees need
+    // an explicit card; weight resolves the client/org weight tariff server-side.
+    pricingKind: 'weight' as 'weight' | 'fixed',
+    rateCardId: '',
   })
+
+  // Flexible pricing pilot: fixed services for the create form. Without the
+  // flag (production agencies) everything below stays hidden and inert.
+  const [flexible, setFlexible] = useState(false)
+  const [fixedCards, setFixedCards] = useState<Array<{ id: string; name: string; isDefault: boolean }>>([])
+  /** Client's own tariffs (weight = profile default, fixed = per-kind assignment). */
+  const [clientRates, setClientRates] = useState<{ weight: string | null; fixed: string | null }>({ weight: null, fixed: null })
+  const [previewLoading, setPreviewLoading] = useState(false)
+  /** Manual creation asks for confirmation with the full summary before the POST. */
+  const [createConfirmOpen, setCreateConfirmOpen] = useState(false)
+  /** Closing the form with data typed asks first (no accidental loss). */
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false)
+  const [preview, setPreview] = useState<{
+    pricingKind: 'fixed' | 'weight'
+    cardName: string
+    customerCharge: number
+    customerRate?: number
+    currency: 'USD' | 'NIO'
+    quantity: number
+    providerCost?: number
+    grossProfit?: number
+  } | null>(null)
+  const canSeeCosts = user.role === 'admin' || user.role === 'billing'
+
+  useEffect(() => {
+    void (async () => {
+      const { configApi } = await import('../lib/config')
+      try {
+        const f = await configApi.features()
+        if (!f.flexiblePricing) return
+        const { cards } = await configApi.listRateCards()
+        setFixedCards(cards.filter((c) => c.pricingKind === 'fixed').map((c) => ({ id: c.id, name: c.name, isDefault: !!c.isDefault })))
+        setFlexible(true)
+      } catch {
+        /* flag endpoint unavailable → feature stays off */
+      }
+    })()
+  }, [])
+
+  // Client tariffs have priority over the agency default (both billing kinds).
+  // The Worker resolves them too; loading them here keeps the select and the
+  // summary showing the same card the package will actually be priced with.
+  useEffect(() => {
+    const id = createForm.client?.id
+    setClientRates({ weight: null, fixed: null })
+    if (!flexible || !id) return
+    let alive = true
+    void (async () => {
+      const loadAssignments = customerApi.rateAssignments ? customerApi.rateAssignments(id).catch(() => []) : Promise.resolve([])
+      const loadCustomer = customerApi.get ? customerApi.get(id).catch(() => null) : Promise.resolve(null)
+      const [assignments, customer] = await Promise.all([loadAssignments, loadCustomer])
+      if (!alive) return
+      const fixed = assignments.find((a) => a.pricingKind === 'fixed')?.rateCardId ?? null
+      // Weight: the client profile default is what the invoice quote uses, so it
+      // leads over a legacy per-kind assignment (fixed still uses assignments).
+      const weight = customer?.defaultRateCardId ?? assignments.find((a) => a.pricingKind === 'weight')?.rateCardId ?? null
+      setClientRates({ weight, fixed })
+      if (fixed) {
+        setCreateForm((f) => (f.pricingKind === 'fixed' ? { ...f, rateCardId: fixed } : f))
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [flexible, createForm.client?.id])
+
+  // Financial summary preview — resolved by the Worker with the same order as
+  // create_package (the panel never computes money). Works for BOTH billing
+  // types: weight (price per lb × weight) and fixed (flat per guía).
+  useEffect(() => {
+    setPreview(null)
+    setPreviewLoading(false)
+    if (!flexible || !createForm.serviceType) return
+    const isFixed = createForm.pricingKind === 'fixed'
+    if (isFixed && fixedCards.length === 0) return
+    const weightLb = Number(createForm.weightLb)
+    if (!isFixed && (!createForm.weightLb.trim() || !Number.isFinite(weightLb) || weightLb <= 0)) return
+    let cancelled = false
+    setPreviewLoading(true)
+    // Weight previews follow the typed weight — debounce so a keystroke never
+    // fires a request per character.
+    const timer = setTimeout(() => {
+      void (async () => {
+        const { billingApi } = await import('../lib/billing')
+        try {
+          const p = await billingApi.pricingPreview({
+            serviceType: createForm.serviceType,
+            pricingKind: createForm.pricingKind,
+            clientId: createForm.client?.id || null,
+            rateCardId: isFixed ? createForm.rateCardId || null : null,
+            weightLb: isFixed ? null : weightLb,
+          })
+          if (!cancelled) {
+            setPreview({
+              pricingKind: p.pricingKind,
+              cardName: p.cardName,
+              customerCharge: p.customerCharge,
+              customerRate: p.customerRate,
+              currency: p.currency,
+              quantity: p.quantity,
+              providerCost: p.providerCost,
+              grossProfit: p.grossProfit,
+            })
+            setPreviewLoading(false)
+          }
+        } catch {
+          if (!cancelled) {
+            setPreview(null)
+            setPreviewLoading(false)
+          }
+        }
+      })()
+    }, isFixed ? 0 : 350)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+      setPreviewLoading(false)
+    }
+  }, [flexible, createForm.pricingKind, createForm.serviceType, createForm.rateCardId, createForm.client?.id, createForm.weightLb, fixedCards.length])
 
   // Bulk invoicing selection (persists across pagination/filter changes).
   const [selected, setSelected] = useState<Set<string>>(new Set())
@@ -256,7 +352,13 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
       reload()
     } catch (e) {
       const raw = e instanceof Error ? e.message : 'No se pudo crear la factura.'
-      setCreateErr(translateBulkError(raw))
+      if (/mezclar paquetes/i.test(raw)) {
+        // A rule, not a retryable glitch: close the review and stop the flow.
+        setBulkPreview(null)
+        setBulkProblems([translateBulkError(raw)])
+      } else {
+        setCreateErr(translateBulkError(raw))
+      }
     } finally {
       setBulkBusy(false)
     }
@@ -273,6 +375,30 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
   useEffect(() => {
     getProviders(user.agency).then(setProviders).catch(() => {})
   }, [user.agency])
+
+  // Same trap as the tariff kind: no provider select means no provider filter.
+  useEffect(() => {
+    if (providers.length <= 1) setFilters((f) => (f.providerId ? { ...f, providerId: undefined } : f))
+  }, [providers.length])
+
+  // The tariff-kind filter only shows when the org actually mixes kinds; a
+  // weight-only agency gets no select that would change nothing.
+  const [mixedKinds, setMixedKinds] = useState(false)
+  useEffect(() => {
+    let alive = true
+    pricingKindAvailability(selectedOrg)
+      .then(({ mixed }) => {
+        if (!alive) return
+        setMixedKinds(mixed)
+        // The select disappears when the agency stops mixing kinds; a leftover
+        // filter would keep hiding rows with no control to clear it.
+        if (!mixed) setFilters((f) => (f.pricingKind ? { ...f, pricingKind: undefined } : f))
+      })
+      .catch(() => alive && setMixedKinds(false))
+    return () => {
+      alive = false
+    }
+  }, [selectedOrg, rev])
 
   // Debounce the search box into the applied filters.
   useEffect(() => {
@@ -297,7 +423,7 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
     beginList()
     let cancelled = false
     setErr(null)
-    listPackages({ ...filters, page, pageSize: PAGE_SIZE, organizationId: selectedOrg })
+    listPackages({ ...filters, page, pageSize, organizationId: selectedOrg })
       .then((r) => {
         if (cancelled) return
         setRows(r.rows)
@@ -309,6 +435,24 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
         getTagsForPackages(r.rows.map((x) => x.id))
           .then((t) => !cancelled && setTagsByPkg(t))
           .catch(() => !cancelled && setTagsByPkg({}))
+        // Paid icon: the invoice + its status come from the Worker because RLS is
+        // default-deny on `invoices` (the PostgREST embed was always null).
+        void import('../lib/billing')
+          .then(({ billingApi }) => billingApi.invoiceLinks(r.rows.map((x) => x.id)))
+          .then(({ links }) => {
+            if (cancelled || links.length === 0) return
+            const byId = new Map(links.map((l) => [l.packageId, l]))
+            setRows((prev) =>
+              prev.map((p) => {
+                const l = byId.get(p.id)
+                if (!l) return p
+                // Same shape the PostgREST embed used to return, so every consumer
+                // (activeInvoiceLink / isPaidInvoiceLink) works unchanged.
+                return { ...p, invoice_packages: [{ invoice_id: l.invoiceId, active: true, invoices: { status: l.status } }] }
+              }),
+            )
+          })
+          .catch(() => {})
       })
       .catch(() => !cancelled && setErr('No se pudieron cargar los paquetes.'))
       .finally(() => !cancelled && doneList())
@@ -337,6 +481,7 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
       from: filters.from,
       to: filters.to,
       tag: filters.tag,
+      pricingKind: filters.pricingKind,
     }
     // +1 unpredicated read for the "Todos" counter (a status outside STATUS_ORDER would make a
     // plain sum of the per-status counts lie).
@@ -372,6 +517,14 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
     setFilters((f) => ({ ...f, ...p }))
     setPage(1)
   }
+
+  // Header sorting: ONE active field at a time, persisted in the same filters the
+  // list query already uses (sort changes keep filters and reset to page 1).
+  const activeSortCol = filters.sortCol ?? 'status_rank'
+  const activeAscending = filters.ascending ?? true
+  const applySort = (field: string, ascending: boolean) => patch({ sortCol: field, ascending })
+  const sortState = (field: string): 'ascending' | 'descending' | 'none' =>
+    activeSortCol === field ? (activeAscending ? 'ascending' : 'descending') : 'none'
 
   /** Chip de la tabla → filtro con chip removible en la tarjeta de filtros. */
   function applyTagFilter(label: string, value?: string | null) {
@@ -411,60 +564,115 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
     }
   }
 
-  const handleCreatePackage = async () => {
+  /** The agency default fixed tariff, or the only card when there is exactly one. */
+  const defaultFixedCardId = () =>
+    fixedCards.find((c) => c.isDefault)?.id ?? (fixedCards.length === 1 ? fixedCards[0].id : '')
+
+  /** Validation shared by the confirm step and the POST. */
+  function validateCreate(): boolean {
     if (!createForm.almacenId.trim()) {
       setCreateError('La guía es obligatoria.')
-      return
+      return false
     }
     if (!createForm.serviceType) {
       setCreateError('El tipo de servicio es obligatorio.')
-      return
+      return false
     }
     if (!createForm.client) {
-      setCreateError('El cliente es obligatorio — elegí uno existente o escribí un nombre nuevo.')
-      return
+      setCreateError('El cliente es obligatorio. Elegí uno existente o escribí un nombre nuevo.')
+      return false
     }
     const weightLb = Number(createForm.weightLb)
-    if (!createForm.weightLb.trim() || !Number.isFinite(weightLb) || weightLb <= 0) {
+    const isFixedCreate = flexible && createForm.pricingKind === 'fixed'
+    if (isFixedCreate) {
+      if (fixedCards.length === 0) {
+        setCreateError('No hay tarifas de cuota fija configuradas. Creá una en Configuración › Tarifas.')
+        return false
+      }
+      if (!createForm.rateCardId) {
+        setCreateError('Elegí la tarifa de cuota fija del paquete.')
+        return false
+      }
+    }
+    // Fixed services bill a flat per-guía amount: weight is optional context,
+    // not a billing input (the owner-defined price is the ONLY money input).
+    if (!isFixedCreate && (!createForm.weightLb.trim() || !Number.isFinite(weightLb) || weightLb <= 0)) {
       setCreateError('El peso (lb) es obligatorio y debe ser mayor a 0.')
-      return
+      return false
     }
     setCreateError(null)
+    return true
+  }
+
+  /** "Crear" opens the confirmation summary; nothing is sent until the operator confirms. */
+  function requestCreatePackage() {
+    if (!validateCreate()) return
+    setCreateConfirmOpen(true)
+  }
+
+  const handleCreatePackage = async () => {
+    if (!validateCreate()) {
+      setCreateConfirmOpen(false)
+      return
+    }
+    // validateCreate guarantees these; capturing them keeps the narrowing.
+    const client = createForm.client!
+    const serviceType = createForm.serviceType as 'aereo' | 'maritimo'
+    const weightLb = Number(createForm.weightLb)
     setCreateLoading(true)
     try {
       // Client comes first (priority): if the admin typed a new name (id ''), the
       // Worker creates the billing client, then the package links it. A package
       // never ships clientless.
-      let clientId = createForm.client.id
+      let clientId = client.id
       let createdNewClient = false
       if (!clientId) {
-        const created = await customerApi.create({ name: createForm.client.name })
+        const created = await customerApi.create({ name: client.name })
         clientId = created.id
         createdNewClient = true
+        // Persist the new client in the form BEFORE the package call: if the package
+        // fails, the retry must reuse this id instead of creating a second client.
+        setCreateForm((f) => ({ ...f, client: { id: created.id, name: created.name } }))
+        // The client already exists on the server — refresh the pickers even if the
+        // package creation below fails.
+        bumpData('clients')
       }
-      const res = await createPackage({
+      const created = await createPackage({
         almacenId: createForm.almacenId.trim(),
         trackingNumber: createForm.trackingNumber || null,
-        serviceType: createForm.serviceType,
+        serviceType,
         // The recipient name derives from the picked/created client — no manual field.
-        referenciaName: createForm.client.name,
+        referenciaName: client.name,
         weightLb,
         pieces: createForm.pieces ? Number(createForm.pieces) : null,
         receivedAt: createForm.receivedAt ? dateInputToTimestamptz(createForm.receivedAt) : null,
         providerCode: createForm.providerCode || null,
         clientId,
         status: createForm.status,
+        // The operator's pick is the authority: the RPC only resolves a fixed
+        // card when the form says fixed, so a weight package never lands as one.
+        pricingKind: createForm.pricingKind,
+        rateCardId: createForm.pricingKind === 'fixed' ? createForm.rateCardId || null : null,
       })
+      // Weight packages keep the tariff they were created with: the Worker
+      // resolves and stamps it (best effort, never blocks the create).
+      if (createForm.pricingKind !== 'fixed') {
+        void billingApi.stampWeightSnapshot(created.id).catch(() => {})
+      }
       // ADR-013: create_package es idempotente por tenant y nunca avisa ni
       // bloquea cross-tenant → el éxito SIEMPRE cierra el modal (el camino de
       // `warning` se eliminó cuando el Worker dejó de devolverlo).
       setShowCreate(false)
-      setCreateForm({ almacenId: '', trackingNumber: '', serviceType: '', weightLb: '', pieces: '1', receivedAt: ymd(new Date()), providerCode: '', client: null, status: 'en_almacen' })
+      setCreateConfirmOpen(false)
+      setCreateForm({ almacenId: '', trackingNumber: '', serviceType: '', weightLb: '', pieces: '1', receivedAt: ymd(new Date()), providerCode: '', client: null, status: 'en_almacen', pricingKind: 'weight', rateCardId: '' })
       resetAfterCreate(createdNewClient)
     } catch (e) {
       setCreateError(e instanceof Error ? e.message : 'Error al crear el paquete.')
     } finally {
       setCreateLoading(false)
+      // The confirmation always resolves: success closes both modals, failure
+      // returns to the form with the error visible.
+      setCreateConfirmOpen(false)
     }
   }
 
@@ -486,10 +694,39 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
     setRev((v) => v + 1)
   }
 
-  const pages = Math.max(1, Math.ceil(count / PAGE_SIZE))
+  // Anything typed in the form (over the openCreate baseline) would be lost on
+  // close, so the operator gets a reusable confirmation first.
+  const createDirty =
+    createForm.almacenId.trim() !== '' ||
+    createForm.trackingNumber.trim() !== '' ||
+    createForm.client !== null ||
+    createForm.serviceType !== '' ||
+    createForm.weightLb.trim() !== '' ||
+    createForm.pieces !== '1' ||
+    createForm.status !== 'en_almacen' ||
+    createForm.pricingKind !== 'weight' ||
+    createForm.rateCardId !== ''
+
+  /** Close the manual form: dirty forms ask before dropping the data. */
+  function requestCloseCreate() {
+    if (createDirty) {
+      setDiscardConfirmOpen(true)
+      return
+    }
+    setShowCreate(false)
+    setCreateError(null)
+  }
+  function discardCreate() {
+    setDiscardConfirmOpen(false)
+    setShowCreate(false)
+    setCreateError(null)
+  }
 
   function openCreate() {
     setCreateError(null)
+    setCreateConfirmOpen(false)
+    setDiscardConfirmOpen(false)
+    setClientRates({ weight: null, fixed: null })
     // Preselect the agency's default provider (junction is_default) — the
     // modal only renders a <select> when the agency has more than one.
     setCreateForm({
@@ -498,6 +735,8 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
       providerCode: (providers.find((p) => p.isDefault) ?? providers[0])?.code ?? '',
       client: null,
       status: 'en_almacen',
+      pricingKind: 'weight',
+      rateCardId: '',
     })
     setShowCreate(true)
   }
@@ -597,46 +836,58 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
       {/* Search + filters — between the transport selector and the lifecycle cards */}
       <Card class="p-4">
         <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <div class="relative col-span-2 lg:col-span-2">
-            <Search class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" aria-hidden="true" />
-            <input
-              ref={searchRef}
-              class={`${inputCls} w-full pl-9`}
-              placeholder="Buscar guía, tracking, nombre o casillero…"
-              value={searchInput}
-              onInput={(e) => setSearchInput((e.target as HTMLInputElement).value)}
-            />
-          </div>
-          <select class={inputCls} onChange={(e) => patch({ providerId: (e.target as HTMLSelectElement).value || undefined })}>
-            <option value="">Todos los proveedores</option>
-            {providers.map((p) => (
-              <option key={p.id} value={p.id}>
-                {providerLabel(p.code)}
-              </option>
-            ))}
-          </select>
-          {/* Sort lives in the mobile list header below; desktop keeps it here */}
-          <div class="hidden items-center gap-2 lg:flex">
-            <label for="shipments-sort" class="whitespace-nowrap text-xs font-medium text-gray-500">
-              Ordenar por
+          {/* Same label + fixed height as the selects below: without the label the
+              search box sat ~20px higher and the row looked misaligned. */}
+          <label class="col-span-2 flex flex-col gap-1 lg:col-span-2">
+            <span class="text-[11px] font-medium uppercase tracking-wide text-gray-400">Buscar</span>
+            <span class="relative block">
+              <Search class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" aria-hidden="true" />
+              <input
+                ref={searchRef}
+                class={`${inputCls} h-10 w-full pl-9`}
+                placeholder="Buscar guía, tracking, nombre o casillero…"
+                value={searchInput}
+                onInput={(e) => setSearchInput((e.target as HTMLInputElement).value)}
+              />
+            </span>
+          </label>
+          {providers.length > 1 && (
+            <label class="flex flex-col gap-1">
+              <span class="text-[11px] font-medium uppercase tracking-wide text-gray-400">Proveedor</span>
+              <select
+                class={`${inputCls} h-10`}
+                aria-label="Filtrar por proveedor"
+                value={filters.providerId ?? ''}
+                onChange={(e) => patch({ providerId: (e.target as HTMLSelectElement).value || undefined })}
+              >
+                <option value="">Todos</option>
+                {providers.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {providerLabel(p.code)}
+                  </option>
+                ))}
+              </select>
             </label>
-            <select
-              id="shipments-sort"
-              class={`${inputCls} min-w-0 flex-1`}
-              value={`${filters.sortCol}:${filters.ascending ? 'asc' : 'desc'}`}
-              onChange={(e) => {
-                const v = (e.target as HTMLSelectElement).value
-                const [col, dir] = v.split(':')
-                patch({ sortCol: col, ascending: dir === 'asc' })
-              }}
-            >
-              {SORTS.map((s) => (
-                <option key={s.col} value={`${s.col}:${s.dir}`}>
-                  {s.label} {s.col === 'status_rank' ? '🎯' : s.dir === 'asc' ? '↑' : '↓'}
-                </option>
-              ))}
-            </select>
-          </div>
+          )}
+          {mixedKinds && (
+            <label class="flex flex-col gap-1">
+              <span class="text-[11px] font-medium uppercase tracking-wide text-gray-400">Tipo de tarifa</span>
+              <select
+                class={`${inputCls} h-10`}
+                aria-label="Filtrar por tipo de tarifa"
+                value={filters.pricingKind ?? ''}
+                onChange={(e) => {
+                  patch({ pricingKind: ((e.target as HTMLSelectElement).value || undefined) as 'weight' | 'fixed' | 'volume' | undefined })
+                  setPage(1)
+                }}
+              >
+                <option value="">Todas</option>
+                <option value="weight">Por peso</option>
+                <option value="fixed">Cuota fija</option>
+                <option value="volume">Por volumen</option>
+              </select>
+            </label>
+          )}
         </div>
         {filters.tag && (
           <div class="mt-3 flex flex-wrap items-center gap-2">
@@ -685,26 +936,9 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
 
       {err && <p class="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{err}</p>}
 
-      {/* Mobile: section header with count + compact sort (desktop keeps them in the filter card) */}
+      {/* Mobile: section header with the count. Sorting lives on the table headers (desktop). */}
       <div class="flex items-center justify-between gap-3 lg:hidden">
         <h2 class="text-lg font-bold text-secondary">Paquetes ({count})</h2>
-        <select
-          id="shipments-sort-m"
-          aria-label="Ordenar por"
-          class="max-w-44 rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-xs text-gray-800 outline-none transition-colors focus:border-primary focus:ring-1 focus:ring-primary"
-          value={`${filters.sortCol}:${filters.ascending ? 'asc' : 'desc'}`}
-          onChange={(e) => {
-            const v = (e.target as HTMLSelectElement).value
-            const [col, dir] = v.split(':')
-            patch({ sortCol: col, ascending: dir === 'asc' })
-          }}
-        >
-          {SORTS.map((s) => (
-            <option key={s.col} value={`${s.col}:${s.dir}`}>
-              {s.label} {s.col === 'status_rank' ? '🎯' : s.dir === 'asc' ? '↑' : '↓'}
-            </option>
-          ))}
-        </select>
       </div>
 
       {/* List — cards on mobile, table on desktop */}
@@ -747,11 +981,19 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
                       <span class="min-w-0 truncate">{cleanName(p.referencia_name)}</span>
                       {isHazmat(p.referencia_name) && <HazmatBadge />}
                       {p.photo_ref && <span title="Tiene foto">🖼️</span>}
-                      {p.invoice_packages?.some((ip) => ip.active) ? (
-                        <span title="Tiene factura" class="text-primary/70">
-                          <FileText class="h-3.5 w-3.5" />
-                        </span>
-                      ) : null}
+                      {(() => {
+                        const link = activeInvoiceLink(p)
+                        if (!link) return null
+                        const paid = isPaidInvoiceLink(link)
+                        return (
+                          <Tooltip text={paid ? 'Factura pagada en su totalidad' : 'Tiene una factura vinculada'}>
+                            <span class={paid ? 'text-emerald-600' : 'text-primary/70'} role="img" aria-label={paid ? 'Factura pagada' : 'Tiene factura'}>
+                              <FileText class="h-3.5 w-3.5" aria-hidden="true" />
+                            </span>
+                          </Tooltip>
+                        )
+                      })()}
+                      <PricingKindIcon kind={p.pricing_kind ?? 'weight'} />
                     </span>
                     <span class="mt-1 flex items-center gap-2 text-xs text-gray-500">
                       <span class="min-w-0 truncate">
@@ -775,13 +1017,31 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
 
         {/* Desktop table */}
         <div class="scroll-thin hidden overflow-x-auto md:block">
-          <table class="w-full min-w-[900px] text-sm">
+          <table class="w-full min-w-[900px] align-middle text-sm">
             <thead>
               <tr class="border-b border-gray-100 bg-gray-50/60 text-left text-xs font-medium uppercase tracking-wide text-gray-500">
-                <th class="px-4 py-3">Guía</th>
+                <th class="px-4 py-3" aria-sort={sortState('almacen_id')}>
+                  <SortableHeader
+                    label="Guía"
+                    field="almacen_id"
+                    sortCol={activeSortCol}
+                    ascending={activeAscending}
+                    onSort={applySort}
+                  />
+                </th>
                 {visibleCols.map((c) => (
-                  <th key={c.key} class="px-4 py-3">
-                    {c.label}
+                  <th key={c.key} class="px-4 py-3" aria-sort={c.sortField ? sortState(c.sortField) : undefined}>
+                    {c.sortField ? (
+                      <SortableHeader
+                        label={c.label}
+                        field={c.sortField}
+                        sortCol={activeSortCol}
+                        ascending={activeAscending}
+                        onSort={applySort}
+                      />
+                    ) : (
+                      c.label
+                    )}
                   </th>
                 ))}
               </tr>
@@ -820,20 +1080,26 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
                           {selected.has(p.id) ? <SquareCheck class="h-4 w-4" /> : <Square class="h-4 w-4" />}
                         </button>
                         {p.almacen_id}
-                        {p.invoice_packages?.some((ip) => ip.active) && (
-                          <button
-                            type="button"
-                            title="Ver factura"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              const activeLink = p.invoice_packages?.find((ip) => ip.active)
-                              setInvoiceId(activeLink?.invoice_id ?? null)
-                            }}
-                            class="text-primary/70 hover:text-primary"
-                          >
-                            <FileText class="h-3.5 w-3.5" />
-                          </button>
-                        )}
+                        {(() => {
+                          const link = activeInvoiceLink(p)
+                          if (!link) return null
+                          const paid = isPaidInvoiceLink(link)
+                          return (
+                            <Tooltip text={paid ? 'Factura pagada en su totalidad' : 'Ver la factura vinculada'}>
+                              <button
+                                type="button"
+                                aria-label={paid ? 'Factura pagada' : 'Ver factura'}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setInvoiceId(link.invoice_id)
+                                }}
+                                class={paid ? 'text-emerald-600 hover:text-emerald-700' : 'text-primary/70 hover:text-primary'}
+                              >
+                                <FileText class="h-3.5 w-3.5" aria-hidden="true" />
+                              </button>
+                            </Tooltip>
+                          )
+                        })()}
                       </span>
                     </td>
                     {visibleCols.map((c) => (
@@ -847,57 +1113,21 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
             </tbody>
           </table>
         </div>
-        {/* Pagination — numeric, condensed with ellipses */}
-        <div class="flex items-center justify-between gap-2 border-t border-gray-100 px-4 py-3 text-sm">
-          <span class="hidden shrink-0 text-gray-500 sm:block">
-            {count} resultados · pág. {page}/{pages}
-          </span>
-          <nav class="flex flex-1 items-center justify-end gap-1" aria-label="Paginación">
-            <button
-              type="button"
-              disabled={page <= 1}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-              aria-label="Anterior"
-              class="rounded-lg px-2 py-1.5 text-gray-500 hover:bg-gray-100 disabled:opacity-40 disabled:hover:bg-transparent"
-            >
-              <ChevronLeft class="h-4 w-4" aria-hidden="true" />
-            </button>
-            {pageWindow(page, pages).map((p, i) =>
-              p === '…' ? (
-                <span key={`e${i}`} class="px-1.5 text-gray-400">
-                  …
-                </span>
-              ) : (
-                <button
-                  key={p}
-                  type="button"
-                  onClick={() => setPage(p)}
-                  aria-current={p === page ? 'page' : undefined}
-                  class={`min-w-[2rem] rounded-lg px-2 py-1.5 text-center tabular-nums transition-colors ${
-                    p === page ? 'bg-primary font-semibold text-white' : 'text-gray-600 hover:bg-gray-100'
-                  }`}
-                >
-                  {p}
-                </button>
-              ),
-            )}
-            <button
-              type="button"
-              disabled={page >= pages}
-              onClick={() => setPage((p) => Math.min(pages, p + 1))}
-              aria-label="Siguiente"
-              class="rounded-lg px-2 py-1.5 text-gray-500 hover:bg-gray-100 disabled:opacity-40 disabled:hover:bg-transparent"
-            >
-              <ChevronRight class="h-4 w-4" aria-hidden="true" />
-            </button>
-          </nav>
-        </div>
+        <Pagination
+          page={page}
+          count={count}
+          pageSize={pageSize}
+          onPageChange={setPage}
+          onPageSizeChange={(size) => { setPageSize(size); setPage(1) }}
+          noun="resultados"
+          disabled={loading}
+        />
       </Card>
 
       {/* ── Create Package Modal ── */}
       {showCreate && (
-        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/40">
-          <div class="w-full max-w-lg rounded-lg bg-white p-6 shadow-xl">
+        <div class="fixed inset-0 z-50 overflow-y-auto bg-black/40 p-4" onClick={requestCloseCreate}>
+          <div class="mx-auto my-6 w-full max-w-lg rounded-lg bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
             <h2 class="text-lg font-semibold text-secondary mb-4">Crear paquete manual</h2>
 
             {createError && (
@@ -966,6 +1196,30 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
                 </Field>
               )}
 
+              {flexible && (
+                <Field label="Tipo de tarifa">
+                  <select
+                    class={inputCls}
+                    value={createForm.pricingKind}
+                    onChange={(e) => {
+                      const kind = (e.target as HTMLSelectElement).value as 'weight' | 'fixed'
+                      setCreateForm({
+                        ...createForm,
+                        pricingKind: kind,
+                        // Client's own fixed tariff wins over the agency default;
+                        // the agency default leads over a single-card fallback.
+                        rateCardId: kind === 'fixed' ? (clientRates.fixed || defaultFixedCardId()) : '',
+                      })
+                    }}
+                  >
+                    <option value="weight">Por peso</option>
+                    <option value="fixed" disabled={fixedCards.length === 0}>
+                      {fixedCards.length === 0 ? 'Cuota fija (sin tarifas configuradas)' : 'Cuota fija'}
+                    </option>
+                  </select>
+                </Field>
+              )}
+
               <Field label="Tipo de servicio (obligatorio)">
                 <select
                   class={inputCls}
@@ -977,6 +1231,50 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
                   <option value="maritimo">Marítimo</option>
                 </select>
               </Field>
+
+              {flexible && createForm.pricingKind === 'fixed' && fixedCards.length > 0 && (
+                <Field label="Tarifa de cuota fija">
+                  <select
+                    class={inputCls}
+                    value={createForm.rateCardId}
+                    onChange={(e) => setCreateForm({ ...createForm, rateCardId: (e.target as HTMLSelectElement).value })}
+                  >
+                    <option value="">Seleccionar…</option>
+                    {fixedCards.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                        {c.isDefault ? ' (por defecto)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <p class="mt-1 text-xs text-gray-500">
+                    {clientRates.fixed
+                      ? 'Precargada con la tarifa especial de este cliente.'
+                      : 'Cuota fija: un monto por guía, sin importar el peso. Se define en Configuración › Tarifas.'}
+                  </p>
+                </Field>
+              )}
+
+              {flexible && createForm.serviceType && (preview || previewLoading) && (
+                <ChargeSummary
+                  loading={previewLoading}
+                  cardName={preview?.cardName}
+                  quantityLabel={
+                    preview
+                      ? preview.pricingKind === 'fixed'
+                        ? '1 guía'
+                        : `${preview.quantity} lb × ${fmtMoney(preview.customerRate ?? 0, preview.currency)}`
+                      : null
+                  }
+                  customerCharge={preview?.customerCharge ?? null}
+                  currency={preview?.currency ?? 'USD'}
+                  unitLabel={preview?.pricingKind === 'fixed' ? 'por guía' : 'total'}
+                  providerCost={preview?.providerCost}
+                  profit={preview?.grossProfit}
+                  canSeeCosts={canSeeCosts}
+                  note="El sistema recalcula y guarda el cobro real al crear el paquete."
+                />
+              )}
 
               <Field label="Estado inicial (manual)">
                 <select
@@ -991,12 +1289,12 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
                   ))}
                 </select>
                 <p class="mt-1 text-xs text-gray-500">
-                  El estado con el que nace el paquete. Podés cambiarlo después desde el detalle del paquete.
+                  Estado con el que se registra el paquete. Podés cambiarlo después desde el detalle del paquete.
                 </p>
               </Field>
 
               <div class="grid grid-cols-2 gap-3">
-                <Field label="Peso (lb)">
+                <Field label={flexible && createForm.pricingKind === 'fixed' ? 'Peso (lb, opcional)' : 'Peso (lb)'}>
                   <input
                     type="number"
                     step="0.1"
@@ -1030,14 +1328,105 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
             </div>
 
             <div class="mt-5 flex justify-end gap-2">
-              <Button variant="ghost" onClick={() => { setShowCreate(false); setCreateError(null) }}>Cancelar</Button>
-              <Button variant="primary" onClick={handleCreatePackage} disabled={createLoading || !createForm.almacenId || !createForm.client || !createForm.serviceType || providers.length === 0}>
+              <Button variant="ghost" onClick={requestCloseCreate}>Cancelar</Button>
+              <Button variant="primary" onClick={requestCreatePackage} disabled={createLoading || !createForm.almacenId || !createForm.client || !createForm.serviceType || providers.length === 0 || (flexible && createForm.pricingKind === 'fixed' && !createForm.rateCardId)}>
                 {createLoading ? 'Creando…' : 'Crear'}
               </Button>
             </div>
           </div>
         </div>
       )}
+
+      {/* Leaving the manual form with data typed asks first. */}
+      <ConfirmDialog
+        open={discardConfirmOpen}
+        onClose={() => setDiscardConfirmOpen(false)}
+        onConfirm={discardCreate}
+        title="¿Descartar los datos del paquete?"
+        message="Todavía no creaste el paquete. Si salís ahora se pierden la guía, el cliente y el resto de lo que cargaste."
+        confirmLabel="Descartar y salir"
+        variant="warning"
+      />
+
+      {/* Confirmation before the POST: the operator reviews exactly what will be
+          created (client, guide, tariff and charge) and can still go back. */}
+      <Modal open={createConfirmOpen} onClose={() => setCreateConfirmOpen(false)} title="Confirmar creación del paquete" size="md">
+        <div class="space-y-3">
+          <p class="text-sm text-gray-600">
+            Revisá los datos antes de crear el paquete. El cobro se calcula y se guarda con la tarifa vigente.
+          </p>
+          <dl class="grid grid-cols-2 gap-x-4 gap-y-2 rounded-lg bg-gray-50 p-3 text-sm">
+            <div>
+              <dt class="text-xs text-gray-400">Cliente</dt>
+              <dd class="font-medium text-gray-800">
+                {createForm.client?.name ?? '—'}
+                {createForm.client && !createForm.client.id && <span class="ml-1 text-[11px] font-normal text-gray-500">(nuevo)</span>}
+              </dd>
+            </div>
+            <div>
+              <dt class="text-xs text-gray-400">Guía (almacén)</dt>
+              <dd class="font-medium text-gray-800">{createForm.almacenId || '—'}</dd>
+            </div>
+            <div>
+              <dt class="text-xs text-gray-400">Tracking</dt>
+              <dd class="text-gray-700">{createForm.trackingNumber || '—'}</dd>
+            </div>
+            <div>
+              <dt class="text-xs text-gray-400">Servicio</dt>
+              <dd class="text-gray-700">{createForm.serviceType === 'maritimo' ? 'Marítimo' : createForm.serviceType === 'aereo' ? 'Aéreo' : '—'}</dd>
+            </div>
+            {flexible && (
+              <div>
+                <dt class="text-xs text-gray-400">Tipo de tarifa</dt>
+                <dd class="text-gray-700">{createForm.pricingKind === 'fixed' ? 'Cuota fija' : 'Por peso'}</dd>
+              </div>
+            )}
+            <div>
+              <dt class="text-xs text-gray-400">{createForm.pricingKind === 'fixed' ? 'Peso (opcional)' : 'Peso'}</dt>
+              <dd class="text-gray-700">{createForm.weightLb ? `${createForm.weightLb} lb` : '—'}</dd>
+            </div>
+            <div>
+              <dt class="text-xs text-gray-400">Piezas</dt>
+              <dd class="text-gray-700">{createForm.pieces || '1'}</dd>
+            </div>
+            <div>
+              <dt class="text-xs text-gray-400">Estado inicial</dt>
+              <dd class="text-gray-700">{STATUS_LABEL[createForm.status] ?? createForm.status}</dd>
+            </div>
+            <div>
+              <dt class="text-xs text-gray-400">Proveedor</dt>
+              <dd class="text-gray-700">{providerLabel(createForm.providerCode) || '—'}</dd>
+            </div>
+          </dl>
+          {flexible && createForm.serviceType && (preview || previewLoading) && (
+            <ChargeSummary
+              loading={previewLoading}
+              cardName={preview?.cardName}
+              quantityLabel={
+                preview
+                  ? preview.pricingKind === 'fixed'
+                    ? '1 guía'
+                    : `${preview.quantity} lb × ${fmtMoney(preview.customerRate ?? 0, preview.currency)}`
+                  : null
+              }
+              customerCharge={preview?.customerCharge ?? null}
+              currency={preview?.currency ?? 'USD'}
+              unitLabel={preview?.pricingKind === 'fixed' ? 'por guía' : 'total'}
+              providerCost={preview?.providerCost}
+              profit={preview?.grossProfit}
+              canSeeCosts={canSeeCosts}
+            />
+          )}
+          <div class="flex justify-end gap-2 pt-1">
+            <Button variant="ghost" onClick={() => setCreateConfirmOpen(false)} disabled={createLoading}>
+              Volver
+            </Button>
+            <Button onClick={handleCreatePackage} disabled={createLoading}>
+              {createLoading ? 'Creando…' : 'Confirmar y crear'}
+            </Button>
+          </div>
+        </div>
+      </Modal>
 
       {invoiceId && (
         <InvoiceDetail
@@ -1048,24 +1437,41 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
         />
       )}
 
-      {/* ── Bulk preview modal ── */}
-      {bulkPreview && (
-        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/40">
-          <div class="w-full max-w-xl rounded-lg bg-white p-6 shadow-xl">
-            <h2 class="text-lg font-semibold text-secondary mb-4">Vista previa — Factura por paquetes</h2>
-            {createErr && <div class="mb-3 rounded-md bg-red-50 p-2 text-sm text-red-700">{createErr}</div>}
-            <div class="mb-4 text-sm text-gray-600">
-              <span class="font-medium">{bulkPreview.clientName}</span> · {bulkPreview.lines.length} paquetes
-            </div>
-            <div class="scroll-thin max-h-64 overflow-y-auto">
-              <table class="w-full text-left text-sm">
+      {/* ── Bulk preview: same Modal + summary language as the single flow ── */}
+      <Modal
+        open={bulkPreview !== null}
+        onClose={clearSelection}
+        title="Vista previa: factura por paquetes"
+        size="lg"
+      >
+        {bulkPreview && (
+          <div class="flex flex-col gap-3">
+            {createErr && (
+              <div class="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">
+                {createErr}
+              </div>
+            )}
+            <p class="text-sm text-gray-600">
+              <span class="font-medium text-gray-800">{bulkPreview.clientName}</span> · {bulkPreview.lines.length} paquete
+              {bulkPreview.lines.length === 1 ? '' : 's'}
+            </p>
+            <p class="text-xs text-gray-500">
+              Tipo de tarifa:{' '}
+              <span class="font-medium text-gray-700">
+                {bulkPreview.lines[0]?.pricingKind === 'fixed' ? 'Cuota fija (1 unidad por guía)' : 'Por peso (tarifa guardada de cada paquete)'}
+              </span>
+            </p>
+            <div class="scroll-thin max-h-64 overflow-x-auto overflow-y-auto rounded-lg border border-gray-100">
+              <table class="w-full min-w-[36rem] text-left text-sm">
                 <thead>
-                  <tr class="border-b border-gray-100 text-xs font-medium uppercase tracking-wide text-gray-500">
+                  <tr class="border-b border-gray-100 bg-gray-50/60 text-xs font-medium uppercase tracking-wide text-gray-500">
                     <th class="px-3 py-2">Guía</th>
                     <th class="px-3 py-2">Tracking</th>
                     <th class="px-3 py-2">Servicio</th>
+                    <th class="px-3 py-2">Tarifa</th>
                     <th class="px-3 py-2">Peso</th>
                     <th class="px-3 py-2 text-right">Precio</th>
+                    {canSeeCosts && <th class="px-3 py-2 text-right">Costo</th>}
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-gray-50">
@@ -1074,15 +1480,39 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
                       <td class="px-3 py-2 font-mono text-xs">{l.guia}</td>
                       <td class="px-3 py-2 font-mono text-xs">{l.tracking ?? '—'}</td>
                       <td class="px-3 py-2">{l.serviceType ?? '—'}</td>
-                      <td class="px-3 py-2">{l.weightLb != null ? `${l.weightLb} lb` : '—'}</td>
+                      <td class="px-3 py-2">
+                        <span
+                          class={`inline-flex rounded px-1.5 py-0.5 text-[11px] font-medium ring-1 ring-inset ${
+                            l.pricingKind === 'fixed'
+                              ? 'bg-emerald-50 text-emerald-700 ring-emerald-200'
+                              : 'bg-sky-50 text-sky-700 ring-sky-200'
+                          }`}
+                        >
+                          {l.pricingKind === 'fixed' ? 'Cuota fija' : 'Por peso'}
+                        </span>
+                        <span class="ml-1.5 text-xs text-gray-600">{l.cardName ?? (l.pricingKind === 'fixed' ? 'Snapshot del paquete' : '—')}</span>
+                      </td>
+                      <td class="px-3 py-2">{l.pricingKind === 'fixed' ? '1 guía' : l.weightLb != null ? `${l.weightLb} lb` : '—'}</td>
                       <td class="px-3 py-2 text-right font-medium">${l.total.toFixed(2)}</td>
+                      {canSeeCosts && <td class="px-3 py-2 text-right text-gray-600">${l.freightCost.toFixed(2)}</td>}
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
-            <div class="mt-4 flex items-center justify-between border-t border-gray-100 pt-4">
-              <div class="text-lg font-bold text-secondary">Total: ${bulkPreview.total.toFixed(2)}</div>
+            {/* Same summary language as the single-package flow, right before the
+                actions: the operator sees the money the draft will snapshot. */}
+            <ChargeSummary
+              quantityLabel={`${bulkPreview.lines.length} ${bulkPreview.lines.length === 1 ? 'paquete' : 'paquetes'}`}
+              customerCharge={bulkPreview.total}
+              currency="USD"
+              unitLabel="total"
+              providerCost={canSeeCosts && typeof bulkPreview.profit === 'number' ? Math.round((bulkPreview.total - bulkPreview.profit + Number.EPSILON) * 100) / 100 : undefined}
+              profit={canSeeCosts && typeof bulkPreview.profit === 'number' ? bulkPreview.profit : null}
+              canSeeCosts={canSeeCosts}
+              note="El sistema recalcula y guarda los montos al crear la factura."
+            />
+            <div class="flex flex-wrap items-center justify-end gap-3 border-t border-gray-100 pt-3">
               <div class="flex gap-2">
                 <Button variant="ghost" onClick={clearSelection}>Cancelar</Button>
                 <Button onClick={createBulkInvoice} disabled={bulkBusy}>
@@ -1091,29 +1521,24 @@ export default function Shipments({ user, onOpen, clientSeed, unassignedSeed, st
               </div>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </Modal>
 
-      {/* ── Bulk error banner ── */}
-      {bulkProblems.length > 0 && !bulkPreview && (
-        <div class="fixed bottom-20 left-1/2 z-40 -translate-x-1/2 max-w-md rounded-xl bg-white border border-red-200 px-5 py-4 text-sm shadow-2xl">
-          <div class="flex items-start gap-3">
-            <div class="text-red-500 text-lg mt-0.5">⚠️</div>
-            <div class="flex-1">
-              <div class="font-semibold text-gray-900 mb-2">No se puede facturar esta selección</div>
-              <ul class="space-y-1.5 text-gray-600">
-                {bulkProblems.map((p, i) => (
-                  <li key={i} class="flex items-start gap-2">
-                    <span class="text-red-400 mt-0.5">•</span>
-                    <span>{p}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-            <button onClick={() => setBulkProblems([])} class="text-gray-400 hover:text-gray-600 text-lg leading-none">×</button>
-          </div>
-        </div>
-      )}
+      {/* Blocking reasons: loud enough that nobody keeps clicking. */}
+      <AlertDialog
+        open={bulkProblems.length > 0 && !bulkPreview}
+        onClose={() => setBulkProblems([])}
+        title="No se puede facturar esta selección"
+      >
+        <ul class="space-y-1.5">
+          {bulkProblems.map((p, i) => (
+            <li key={i} class="flex items-start gap-2">
+              <span class="mt-0.5 text-red-400" aria-hidden="true">•</span>
+              <span>{p}</span>
+            </li>
+          ))}
+        </ul>
+      </AlertDialog>
 
       {/* ── Bulk selection floating bar ── */}
       {selected.size > 0 && !bulkPreview && (

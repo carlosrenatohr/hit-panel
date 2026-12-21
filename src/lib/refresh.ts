@@ -1,4 +1,4 @@
-import { insforge } from './insforge'
+import { supabase } from './insforge'
 
 const WORKER_URL =
   (import.meta.env.PUBLIC_API_URL as string | undefined)?.replace(/\/+$/, '') ??
@@ -10,26 +10,11 @@ const WORKER_URL =
 const COOLDOWN_SEC = 5 * 60
 const COOLDOWN_KEY = (guia: string) => `hit:refresh-cd:${guia}`
 
-// The SDK keeps the live access token in the client's (private) TokenManager —
-// `insforge.tokenManager.getAccessToken()`. `.auth` does NOT expose it publicly, so
-// read it through a minimal interface (private at the type level, present at runtime).
-// Same pattern as src/lib/billing.ts.
-interface TokenSource {
-  getAccessToken?: () => string | null
-  getSession?: () => { accessToken?: string | null } | null
-}
-interface ClientWithToken {
-  tokenManager?: TokenSource
-  auth?: TokenSource
-}
-function accessToken(): string | null {
-  const c = insforge as unknown as ClientWithToken
-  return (
-    c.tokenManager?.getAccessToken?.() ??
-    c.auth?.getAccessToken?.() ??
-    c.auth?.getSession?.()?.accessToken ??
-    null
-  )
+// The Supabase client keeps the live session in memory/localStorage; read the
+// access token through the public API (no private token-manager internals).
+async function accessToken(): Promise<string | null> {
+  const { data } = await supabase.auth.getSession()
+  return data.session?.access_token ?? null
 }
 
 export interface RefreshOutcome {
@@ -44,7 +29,7 @@ export interface RefreshOutcome {
  * the Worker gates on the caller's role before touching Cargotrack.
  */
 export async function refreshPackage(guia: string): Promise<RefreshOutcome> {
-  const token = accessToken()
+  const token = await accessToken()
   if (!token) {
     return { ok: false, message: 'Sesión expirada. Vuelve a iniciar sesión.' }
   }

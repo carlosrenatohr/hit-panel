@@ -23,6 +23,18 @@ export const STATUS_SHORT: Record<ShipmentStatus, string> = {
   desconocido: 'Desconocido',
 }
 
+// Icon tone mirrors the solid dot, so the two cues never disagree. The icon itself
+// lives in LifecycleOverview (STATUS_ICON), next to the lifecycle cards.
+export const STATUS_ICON_TONE: Record<ShipmentStatus, string> = {
+  en_almacen: 'text-green-500',
+  parcial: 'text-yellow-500',
+  en_transito: 'text-red-500',
+  en_destino: 'text-purple-500',
+  entregado: 'text-orange-500',
+  excepcion: 'text-gray-500',
+  desconocido: 'text-gray-300',
+}
+
 // Solid dot — compact indicator for dense table rows.
 export const STATUS_DOT: Record<ShipmentStatus, string> = {
   en_almacen: 'bg-green-500',
@@ -95,7 +107,6 @@ export const PIPELINE_STEP: Record<ShipmentStatus, number> = {
 export const PIPELINE_STAGES = ['Bodega Miami', 'En tránsito', 'Nicaragua', 'Entregado']
 
 export const SERVICE_LABEL: Record<string, string> = { aereo: 'Aéreo', maritimo: 'Marítimo' }
-export const SERVICE_EMOJI: Record<string, string> = { aereo: '✈️', maritimo: '🚢' }
 export const PROVIDER_LABEL: Record<string, string> = {
   everest: 'Everest',
   global_connection: 'Global Connection',
@@ -141,6 +152,19 @@ export function providerLabel(code?: string | null): string {
  */
 export function toLocalDate(value: string): Date {
   return /^\d{4}-\d{2}-\d{2}$/.test(value) ? new Date(`${value}T00:00:00`) : new Date(value)
+}
+
+/**
+ * Today's calendar day (YYYY-MM-DD) from the device clock. Date inputs and invoice
+ * defaults are business calendar days, so they come from LOCAL date parts —
+ * `toISOString()` returns the UTC day, which after 18:00 in UTC−6 (Nicaragua) is
+ * already tomorrow.
+ */
+export function todayLocalISO(now: Date = new Date()): string {
+  const y = now.getFullYear()
+  const m = String(now.getMonth() + 1).padStart(2, '0')
+  const d = String(now.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
 }
 
 export function fmtDateTime(s?: string | null): string {

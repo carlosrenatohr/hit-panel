@@ -1,7 +1,7 @@
-import { AlertTriangle, Biohazard, Clock, Loader2, X } from 'lucide-preact'
+import { AlertTriangle, Biohazard, CheckCircle2, Clock, Loader2, X } from 'lucide-preact'
 import type { LucideIcon } from 'lucide-preact'
 import type { ComponentChildren, JSX } from 'preact'
-import { useEffect, useState } from 'preact/hooks'
+import { useEffect, useRef, useState } from 'preact/hooks'
 import { STATUS_DOT, STATUS_LABEL, STATUS_SOFT } from '../lib/format'
 import type { ShipmentStatus } from '../lib/types'
 
@@ -136,14 +136,84 @@ export function IconButton({
   )
 }
 
-/** Immediate hover tooltip (pure CSS — no JS delay). Wrap an icon-only button. */
-export function Tooltip({ text, children }: { text: string; children: ComponentChildren }) {
+/** Hover/focus hint. The bubble is `position: fixed` and clamped to the viewport:
+ *  an absolutely positioned bubble inside a scroll container (the package table,
+ *  invoice rows, modals) pushed scrollWidth and got clipped, so the text stayed
+ *  hidden and the page flickered as it opened. `align`/`placement` still only
+ *  pick the preferred side; the clamp wins at the edges. */
+export function Tooltip({
+  text,
+  children,
+  align = 'center',
+  placement = 'top',
+}: {
+  text: string
+  children: ComponentChildren
+  align?: 'start' | 'center' | 'end'
+  placement?: 'top' | 'bottom'
+}) {
+  const anchorRef = useRef<HTMLSpanElement>(null)
+  const bubbleRef = useRef<HTMLSpanElement>(null)
+  const [open, setOpen] = useState(false)
+  const [coords, setCoords] = useState<{ top: number; left: number } | null>(null)
+
+  const place = () => {
+    const anchor = anchorRef.current?.getBoundingClientRect()
+    if (!anchor || typeof window === 'undefined') return
+    const bubble = bubbleRef.current?.getBoundingClientRect()
+    const width = bubble?.width ?? 0
+    const height = bubble?.height ?? 0
+    const gap = 6
+    const margin = 8
+    const preferred =
+      align === 'start' ? anchor.left : align === 'end' ? anchor.right - width : anchor.left + anchor.width / 2 - width / 2
+    const left = Math.min(Math.max(margin, preferred), Math.max(margin, window.innerWidth - width - margin))
+    let top = placement === 'bottom' ? anchor.bottom + gap : anchor.top - height - gap
+    // Flip below when the bubble would leave the viewport at the top.
+    if (top < margin) top = anchor.bottom + gap
+    setCoords({ top, left })
+  }
+
+  useEffect(() => {
+    if (!open) return
+    place()
+    const onScrollOrResize = () => place()
+    window.addEventListener('scroll', onScrollOrResize, true)
+    window.addEventListener('resize', onScrollOrResize)
+    return () => {
+      window.removeEventListener('scroll', onScrollOrResize, true)
+      window.removeEventListener('resize', onScrollOrResize)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, text, align, placement])
+
+  const show = () => {
+    setOpen(true)
+    place()
+  }
+  const hide = (e?: JSX.TargetedFocusEvent<HTMLSpanElement>) => {
+    const next = e?.relatedTarget as Node | null
+    if (next && anchorRef.current?.contains(next)) return
+    setOpen(false)
+  }
+
   return (
-    <span class="group relative inline-flex">
+    <span
+      ref={anchorRef}
+      class="inline-flex"
+      onMouseEnter={show}
+      onMouseLeave={() => setOpen(false)}
+      onFocusIn={show}
+      onFocusOut={hide}
+    >
       {children}
       <span
+        ref={bubbleRef}
         role="tooltip"
-        class="pointer-events-none absolute bottom-full left-1/2 z-30 mb-1.5 hidden w-max max-w-56 -translate-x-1/2 whitespace-normal rounded-lg bg-secondary px-2.5 py-1.5 text-[11px] font-normal leading-snug text-white opacity-0 shadow-lg transition-opacity duration-100 group-hover:block group-hover:opacity-100 group-focus-within:opacity-100"
+        style={{ top: `${coords?.top ?? 0}px`, left: `${coords?.left ?? 0}px` }}
+        class={`pointer-events-none fixed z-50 w-max max-w-[min(14rem,calc(100vw-2rem))] whitespace-normal rounded-lg bg-secondary px-2.5 py-1.5 text-[11px] font-normal leading-snug text-white shadow-lg transition-opacity duration-100 ${
+          open ? 'visible opacity-100' : 'invisible opacity-0'
+        }`}
       >
         {text}
       </span>
@@ -354,6 +424,106 @@ export function BottomSheet({
         {fullscreen ? <div class="flex-1 overflow-y-auto">{children}</div> : children}
       </div>
     </div>
+  )
+}
+
+/** Floating, self-dismissing confirmation. The belt-and-suspenders feedback for
+ *  audited actions: prominent on purpose, but never blocks the next click. */
+export function Toast({
+  open,
+  onClose,
+  title,
+  message,
+  tone = 'success',
+  duration = 4500,
+}: {
+  open: boolean
+  onClose: () => void
+  title: string
+  message?: string
+  tone?: 'success' | 'error'
+  /** Auto-dismiss delay in ms. */
+  duration?: number
+}) {
+  useEffect(() => {
+    if (!open) return
+    const timer = setTimeout(onClose, duration)
+    return () => clearTimeout(timer)
+  }, [open, title, message, duration, onClose])
+
+  if (!open) return null
+  const tones = {
+    success: {
+      box: 'border-emerald-200 bg-white',
+      icon: 'bg-emerald-100 text-emerald-600',
+      title: 'text-emerald-900',
+      body: 'text-emerald-800/80',
+    },
+    error: {
+      box: 'border-red-200 bg-white',
+      icon: 'bg-red-100 text-red-600',
+      title: 'text-red-900',
+      body: 'text-red-800/80',
+    },
+  }[tone]
+  return (
+    <div class="pointer-events-none fixed inset-x-0 top-4 z-[60] flex justify-center px-4 print:hidden">
+      <div
+        role="status"
+        aria-live="polite"
+        class={`toast-in pointer-events-auto flex w-full max-w-md items-start gap-3 rounded-2xl border px-4 py-3 shadow-2xl ${tones.box}`}
+      >
+        <span class={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${tones.icon}`} aria-hidden="true">
+          {tone === 'success' ? <CheckCircle2 class="h-5 w-5" /> : <AlertTriangle class="h-5 w-5" />}
+        </span>
+        <div class="min-w-0 flex-1">
+          <div class={`text-sm font-semibold ${tones.title}`}>{title}</div>
+          {message && <div class={`mt-0.5 text-xs leading-snug ${tones.body}`}>{message}</div>}
+        </div>
+        <button type="button" onClick={onClose} aria-label="Cerrar aviso" class="shrink-0 rounded p-1 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-600">
+          <X class="h-3.5 w-3.5" />
+        </button>
+      </div>
+    </div>
+  )
+}
+
+/** Blocking alert for rules that must stop the flow (e.g. mixing billing kinds).
+ *  Deliberately louder than an inline banner: emoji, tinted icon and one action. */
+export function AlertDialog({
+  open,
+  onClose,
+  title,
+  children,
+  tone = 'danger',
+  label = 'Entendido',
+}: {
+  open: boolean
+  onClose: () => void
+  title: string
+  children: ComponentChildren
+  tone?: 'danger' | 'warning' | 'info' | 'success'
+  label?: string
+}) {
+  if (!open) return null
+  const tones = {
+    danger: { emoji: '⛔', circle: 'bg-red-50 text-red-600 ring-red-100', title: 'text-red-900', body: 'text-red-800/90' },
+    warning: { emoji: '⚠️', circle: 'bg-amber-50 text-amber-600 ring-amber-100', title: 'text-amber-900', body: 'text-amber-800/90' },
+    info: { emoji: 'ℹ️', circle: 'bg-sky-50 text-sky-600 ring-sky-100', title: 'text-sky-900', body: 'text-sky-800/90' },
+    success: { emoji: '✅', circle: 'bg-emerald-50 text-emerald-600 ring-emerald-100', title: 'text-emerald-900', body: 'text-emerald-800/90' },
+  }[tone]
+  return (
+    <Modal open={open} onClose={onClose} title={title} size="sm">
+      <div class={`flex items-start gap-3 rounded-xl ring-1 ring-inset p-3 ${tones.circle}`}>
+        <span class="text-2xl leading-none" aria-hidden="true">
+          {tones.emoji}
+        </span>
+        <div class={`min-w-0 flex-1 text-sm leading-snug ${tones.body}`}>{children}</div>
+      </div>
+      <div class="mt-5 flex justify-end">
+        <Button onClick={onClose}>{label}</Button>
+      </div>
+    </Modal>
   )
 }
 
