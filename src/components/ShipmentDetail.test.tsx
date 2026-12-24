@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import ShipmentDetail from './ShipmentDetail';
 import { deletePackage, deleteTag, getPackageDetail, setPackageClient, setPackageWeight } from '../lib/insforge';
+import { refreshCooldownUntil } from '../lib/refresh';
 import { configApi } from '../lib/config';
 import { billingApi } from '../lib/billing';
 import type { PackageDetail } from '../lib/types';
@@ -118,6 +119,8 @@ const adminUser = { id: 'u-1', email: 'admin@hit-cargo.com', role: 'admin' as co
 describe('ShipmentDetail', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    refreshPackage.mockReset().mockResolvedValue({ ok: true, provider: 'everest' });
+    vi.mocked(refreshCooldownUntil).mockReset().mockReturnValue(0);
     vi.mocked(configApi.features).mockResolvedValue({ flexiblePricing: false });
   });
 
@@ -155,6 +158,32 @@ describe('ShipmentDetail', () => {
       expect(refreshPackage).toHaveBeenCalledWith('910500');
       expect(onChanged).toHaveBeenCalled();
     });
+  });
+
+  it('shows the Spanish failure message from a rejected refresh as an alert', async () => {
+    refreshPackage.mockResolvedValue({
+      ok: false,
+      message: 'La guía existe en Cargotrack pero pertenece a otro casillero o a una agencia que no sincroniza.',
+    });
+    render(<ShipmentDetail guia="910500" user={adminUser} onClose={() => {}} />);
+    await waitFor(() => expect(screen.getAllByText('910500').length).toBeGreaterThan(0));
+
+    fireEvent.click(screen.getByText('Refrescar ahora'));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('La guía existe en Cargotrack pero pertenece a otro casillero o a una agencia que no sincroniza.'),
+      ).toBeTruthy();
+    });
+  });
+
+  it('disables the refresh button and shows a countdown while the cooldown is active', async () => {
+    vi.mocked(refreshCooldownUntil).mockReturnValue(Date.now() + 90_000);
+    render(<ShipmentDetail guia="910500" user={adminUser} onClose={() => {}} />);
+    await waitFor(() => expect(screen.getAllByText('910500').length).toBeGreaterThan(0));
+
+    const btn = screen.getByRole('button', { name: /Refrescar en/ }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
   });
 
   it('hides the refresh button for non-admin roles', async () => {
