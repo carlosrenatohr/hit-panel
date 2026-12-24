@@ -511,10 +511,10 @@ export default function ShipmentDetail({
             <Spinner label="Cargando detalle…" />
           </div>
         ) : !d ? (
-          <p class="p-6 text-red-600">{err}</p>
+          <p class="p-6 text-red-600" role="alert">{err}</p>
         ) : (
           <div class="space-y-5 p-5">
-            {err && <p class="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{err}</p>}
+            {err && <p class="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{err}</p>}
 
             {/* Pipeline + at-a-glance */}
             <section class="rounded-xl border border-gray-100 bg-white p-4">
